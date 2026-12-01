@@ -1,6 +1,6 @@
 {
   "name": "uniqu",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "description": "Canonical query representation for filters, sorting, pagination, and projection",
   "private": true,
   "type": "module",
