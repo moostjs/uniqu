@@ -91,7 +91,7 @@ export type ComparisonNode<T = Record<string, unknown>, Nav extends Record<strin
   [K in keyof T & string]?: T[K] | FieldOpsFor<T[K]>
 } & (string extends keyof Nav
   ? {}
-  : { [K in keyof Nav & string]?: RelationPredicate<NavTarget<NonNullable<Nav[K]>>> })
+  : { [K in keyof Nav & string]?: RelationPredicate<NavTarget<Nav[K]>> })
 
 /**
  * Branch node: logical combination of child expressions.
@@ -316,13 +316,16 @@ export interface Uniquery<
   insights?: UniqueryInsights
 }
 
-/** Unwrap array types (mutable or readonly) to get the element type for nav props. */
-export type NavTarget<T> = T extends ReadonlyArray<infer U> ? U : T
+/**
+ * The target of a nav prop: the element of a to-many array (mutable or readonly), without the
+ * `null` / `undefined` of an optional or nullable nav prop.
+ */
+export type NavTarget<T> = T extends ReadonlyArray<infer U> ? U : NonNullable<T>
 
 /**
  * A typed $with relation entry.
  * When Nav is typed (from __navProps), name is constrained to known nav prop keys.
- * Each entry gets its own filter/controls typed to the target entity.
+ * Each entry gets its own filter/controls typed to the target entity ({@link NavTarget}).
  * Falls back to untyped WithRelation when Nav has no known keys.
  */
 export type TypedWithRelation<Nav extends Record<string, unknown>> =
@@ -331,11 +334,8 @@ export type TypedWithRelation<Nav extends Record<string, unknown>> =
     : {
         [K in keyof Nav & string]: {
           name: K
-          filter?: FilterExpr<OwnOf<NavTarget<NonNullable<Nav[K]>>>, NavOf<NavTarget<NonNullable<Nav[K]>>>>
-          controls?: UniqueryControls<
-            OwnOf<NavTarget<Nav[K]>>,
-            NavTarget<Nav[K]> extends { __navProps: infer N extends Record<string, unknown> } ? N : Record<string, unknown>
-          >
+          filter?: FilterExpr<OwnOf<NavTarget<Nav[K]>>, NavOf<NavTarget<Nav[K]>>>
+          controls?: UniqueryControls<OwnOf<NavTarget<Nav[K]>>, NavOf<NavTarget<Nav[K]>>>
           insights?: UniqueryInsights
         }
       }[keyof Nav & string] | (keyof Nav & string)
@@ -438,6 +438,25 @@ export type ValidGroupBy<T, Q, D extends string = keyof T & string> =
     : unknown
 
 /**
+ * Validation type for aggregate signatures, the `$sort` twin of {@link ValidGroupBy}: maps each
+ * `$sort` key of `Q` that is not a column of the result row (a `$groupBy` key or a `$select`
+ * field or alias, see {@link StageRow}) to `never`, so a misspelled key fails to compile at that
+ * key. Checks a single-level query; `unknown` for a two-level query (`$from`) and when the `$sort`
+ * keys are not literal (a `Record<string, …>` variable, a computed key from sort state).
+ *
+ * ```ts
+ * aggregate<const Q extends AggregateQuery<T>>(q: Q & ValidGroupBy<T, Q> & ValidAggSort<T, Q>): ...
+ * ```
+ */
+export type ValidAggSort<T, Q> = Q extends { controls: infer C extends { $sort: object } }
+  ? C extends { $from: object }
+    ? unknown
+    : string extends keyof C['$sort']
+      ? unknown
+      : { controls: { $sort: { [K in keyof C['$sort']]: K extends keyof StageRow<T, C> ? C['$sort'][K] : never } } }
+  : unknown
+
+/**
  * The `number | null` members of the expression entries in a `$select` (row-level aggregates over an
  * expression, group-level expressions). `unknown` when there are none, so the intersection carries no
  * empty `{}` member and typed rows compare equal to the written-out row type.
@@ -449,7 +468,8 @@ type ExprAliasMembers<Select extends readonly unknown[]> =
 /**
  * Infer the result row type from an aggregate query's $select.
  * Dimension fields preserve their original type from T.
- * Aggregate expressions: min/max/first/last preserve original type, others → number.
+ * Aggregate expressions: min/max/first/last preserve original type; sum/avg over a field that is
+ * not a number (a decimal held as a string) keep the field's type too; others → number.
  * Expression aggregates and group-level expressions: `number | null`.
  * Calendar buckets: {@link CalendarBucketLabel}, `| null` when the source is optional or nullable.
  */
@@ -459,7 +479,10 @@ export type AggregateResult<
 > =
   { [K in Extract<Select[number], string> & keyof T]: T[K] }
   & { [A in Extract<Select[number], AggregateExpr> as ResolveAlias<A>]:
-      A extends { $fn: 'min' | 'max' | 'first' | 'last'; $field: infer F extends keyof T & string } ? T[F] : number
+      A extends { $fn: 'min' | 'max' | 'first' | 'last'; $field: infer F extends keyof T & string } ? T[F]
+      : A extends { $fn: 'sum' | 'avg'; $field: infer F extends keyof T & string }
+        ? F extends NumericColumns<T> ? number : T[F]
+        : number
     }
   & ExprAliasMembers<Select>
   & { [B in Extract<Select[number], BucketExpr> as ResolveAlias<B>]:
@@ -565,7 +588,7 @@ export type NestedAggregateResult<T, Q> = Q extends { controls: infer C extends 
   ? AggregateResult<StageRow<T, C['$from']>, SelectOf<C>>
   : never
 
-/** Inner columns whose values are numbers (or untyped): valid `sum` / `avg` / arithmetic operands. */
+/** Fields / inner columns whose values are numbers (or untyped): valid `sum` / `avg` / arithmetic operands. */
 type NumericColumns<Row> = {
   [K in keyof Row & string]-?: unknown extends Row[K] ? K : [NonNullable<Row[K]>] extends [number] ? K : never
 }[keyof Row & string]

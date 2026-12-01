@@ -17,6 +17,7 @@ import type {
   NullsPlacement,
   UniqueryControls,
   ValidGroupBy,
+  ValidAggSort,
   AggregateExpr,
   AggregateStage,
   NestedAggregateControls,
@@ -35,7 +36,7 @@ interface Ticket {
 }
 
 declare function aggregate<const Q extends AggregateQuery<Ticket>>(
-  q: Q & ValidGroupBy<Ticket, Q>,
+  q: Q & ValidGroupBy<Ticket, Q> & ValidAggSort<Ticket, Q>,
 ): Q['controls']['$select'] extends readonly (string | object)[]
   ? AggregateResult<Ticket, NonNullable<Q['controls']['$select']>>[]
   : never
@@ -146,6 +147,137 @@ describe('ValidGroupBy', () => {
         $groupBy: ['week'],
       },
     })
+  })
+})
+
+describe('ValidAggSort (aggregate $sort keys)', () => {
+  it('accepts a dimension, a computed alias, a default alias, bucket and expression aliases', () => {
+    const rows = aggregate({
+      controls: {
+        $groupBy: ['status', 'week_openedAt', 'd'],
+        $select: [
+          'status',
+          { $bucket: 'week', $field: 'openedAt' },
+          { $bucket: 'day', $field: 'openedAt', $as: 'd' },
+          { $fn: 'count', $field: '*' },
+          { $fn: 'sum', $field: 'points', $as: 'total' },
+          { $expr: { $op: '/', $args: ['total', 'count_star'] }, $as: 'avgPts' },
+        ],
+        $sort: { status: 1, week_openedAt: -1, d: 1, count_star: -1, total: -1, avgPts: 1 },
+      },
+    })
+    expectTypeOf(rows[0].total).toEqualTypeOf<number>()
+    // a $groupBy key that is not selected is a sort name too
+    aggregate({
+      controls: { $groupBy: ['status'], $select: [{ $fn: 'count', $field: '*', $as: 'n' }], $sort: { status: 1 } },
+    })
+  })
+
+  it('rejects a misspelled key, at that key', () => {
+    aggregate({
+      controls: {
+        $groupBy: ['status'],
+        $select: ['status', { $fn: 'count', $field: '*', $as: 'n' }],
+        $sort: {
+          n: -1,
+          // @ts-expect-error — 'nn' is neither a $groupBy key nor a $select field or alias
+          nn: 1,
+        },
+      },
+    })
+    aggregate({
+      controls: {
+        $groupBy: ['status'],
+        $select: ['status', { $fn: 'sum', $field: 'points', $as: 'total' }],
+        $sort: {
+          // @ts-expect-error — 'points' is a table field, not a column of the result
+          points: 1,
+        },
+      },
+    })
+  })
+
+  it('passes without $sort and for a query that is not a literal', () => {
+    aggregate({ controls: { $groupBy: ['status'], $select: ['status'] } })
+    expectTypeOf<ValidAggSort<Ticket, { controls: { $groupBy: ['status'] } }>>().toEqualTypeOf<unknown>()
+    expectTypeOf<ValidAggSort<Ticket, AggregateQuery<Ticket>>>().toEqualTypeOf<unknown>()
+  })
+
+  it('passes a $sort whose keys are not literal (sort state)', () => {
+    const order: Record<string, 1 | -1> = { n: -1 }
+    aggregate({
+      controls: { $groupBy: ['status'], $select: ['status', { $fn: 'count', $field: '*', $as: 'n' }], $sort: order },
+    })
+    const key = 'n' as 'status' | 'n'
+    aggregate({
+      controls: {
+        $groupBy: ['status'],
+        $select: ['status', { $fn: 'count', $field: '*', $as: 'n' }],
+        $sort: { [key]: -1 as 1 | -1 },
+      },
+    })
+    // a const literal computed key is still checked
+    const typo = 'nn'
+    aggregate({
+      controls: {
+        $groupBy: ['status'],
+        $select: ['status', { $fn: 'count', $field: '*', $as: 'n' }],
+        // @ts-expect-error — 'nn' is not a column of the result
+        $sort: { [typo]: 1 },
+      },
+    })
+  })
+
+  it('leaves a two-level query ($from) to the outer stage', () => {
+    expectTypeOf<
+      ValidAggSort<Ticket, { controls: { $from: { controls: { $groupBy: ['status'] } }; $sort: { anything: 1 } } }>
+    >().toEqualTypeOf<unknown>()
+  })
+})
+
+describe('AggregateResult: sum / avg over a decimal (string) field', () => {
+  interface Sale {
+    region: string
+    /** a decimal, held as a string */
+    total: string
+    discount: string | null
+    qty: number
+    weight?: number
+    raw: any
+    meta: unknown
+  }
+  type Row = AggregateResult<
+    Sale,
+    [
+      { $fn: 'sum'; $field: 'total'; $as: 'revenue' },
+      { $fn: 'avg'; $field: 'total'; $as: 'avgTotal' },
+      { $fn: 'sum'; $field: 'total' },
+      { $fn: 'sum'; $field: 'discount'; $as: 'disc' },
+      { $fn: 'sum'; $field: 'qty'; $as: 'units' },
+      { $fn: 'avg'; $field: 'weight'; $as: 'avgWeight' },
+      { $fn: 'sum'; $field: 'raw'; $as: 'r' },
+      { $fn: 'avg'; $field: 'meta'; $as: 'm' },
+      { $fn: 'count'; $field: 'total'; $as: 'n' },
+      { $fn: 'countDistinct'; $field: 'total'; $as: 'nd' },
+      { $fn: 'max'; $field: 'total'; $as: 'top' },
+    ]
+  >
+
+  it('keeps the field type over a field that is not a number', () => {
+    expectTypeOf<Row['revenue']>().toEqualTypeOf<string>()
+    expectTypeOf<Row['avgTotal']>().toEqualTypeOf<string>()
+    expectTypeOf<Row['sum_total']>().toEqualTypeOf<string>()
+    expectTypeOf<Row['disc']>().toEqualTypeOf<string | null>()
+  })
+
+  it('stays number over a number field, an untyped field, and for count / countDistinct', () => {
+    expectTypeOf<Row['units']>().toEqualTypeOf<number>()
+    expectTypeOf<Row['avgWeight']>().toEqualTypeOf<number>()
+    expectTypeOf<Row['r']>().toEqualTypeOf<number>()
+    expectTypeOf<Row['m']>().toEqualTypeOf<number>()
+    expectTypeOf<Row['n']>().toEqualTypeOf<number>()
+    expectTypeOf<Row['nd']>().toEqualTypeOf<number>()
+    expectTypeOf<Row['top']>().toEqualTypeOf<string>()
   })
 })
 
@@ -313,6 +445,86 @@ describe('relational predicates', () => {
     }
     expectTypeOf(badKey).toExtend<object>()
     expectTypeOf(badValue).toExtend<object>()
+  })
+
+  it('$with controls on an OPTIONAL / nullable nav are typed through the target', () => {
+    type OptNav = { ticket?: TicketT | null; issues?: IssueT[] }
+    const ok: Uniquery<IssueOwn, OptNav> = {
+      controls: {
+        $with: [
+          { name: 'ticket', controls: { $select: ['status', 'teamId'], $sort: { key: 1 }, $nulls: { key: 'last' } } },
+          { name: 'issues', controls: { $select: ['title'], $sort: { id: -1 }, $limit: 5 } },
+        ],
+      },
+    }
+    expectTypeOf(ok).toExtend<Uniquery<IssueOwn, OptNav>>()
+    const badSelect: Uniquery<IssueOwn, OptNav> = {
+      // @ts-expect-error — 'titel' is not an Issue field
+      controls: { $with: [{ name: 'issues', controls: { $select: ['titel'] } }] },
+    }
+    const badSort: Uniquery<IssueOwn, OptNav> = {
+      // @ts-expect-error — 'nope' is not a Ticket field
+      controls: { $with: [{ name: 'ticket', controls: { $sort: { nope: 1 } } }] },
+    }
+    expectTypeOf(badSelect).toExtend<object>()
+    expectTypeOf(badSort).toExtend<object>()
+  })
+
+  it('nested $with controls stay typed two levels deep through optional navs', () => {
+    interface OptTicketT { __ownProps: TicketOwn; __navProps: { team?: TeamT; issues?: OptIssueT[] } }
+    interface OptIssueT { __ownProps: IssueOwn; __navProps: { ticket?: OptTicketT | null } }
+    type Nav = OptIssueT['__navProps']
+    const ok: Uniquery<IssueOwn, Nav> = {
+      controls: {
+        $with: [
+          {
+            name: 'ticket',
+            controls: {
+              $select: ['status'],
+              $with: ['team', { name: 'issues', filter: { title: 'x' }, controls: { $select: ['title'], $sort: { id: -1 } } }],
+            },
+          },
+        ],
+      },
+    }
+    expectTypeOf(ok).toExtend<Uniquery<IssueOwn, Nav>>()
+    const badName: Uniquery<IssueOwn, Nav> = {
+      controls: {
+        $with: [
+          {
+            name: 'ticket',
+            // @ts-expect-error — 'labels' is not a Ticket relation
+            controls: { $with: ['labels'] },
+          },
+        ],
+      },
+    }
+    const badField: Uniquery<IssueOwn, Nav> = {
+      controls: {
+        $with: [
+          {
+            name: 'ticket',
+            controls: {
+              $with: [
+                // @ts-expect-error — 'titel' is not an Issue field
+                { name: 'issues', controls: { $select: ['titel'] } },
+              ],
+            },
+          },
+        ],
+      },
+    }
+    expectTypeOf(badName).toExtend<object>()
+    expectTypeOf(badField).toExtend<object>()
+  })
+
+  it('a $with target without __ownProps keeps untyped controls', () => {
+    interface PlainRow { a: number }
+    type PlainNav = { rows?: PlainRow[] }
+    const q: Uniquery<IssueOwn, PlainNav> = {
+      controls: { $with: [{ name: 'rows', controls: { $select: ['anything'], $sort: { other: 1 } } }] },
+    }
+    expectTypeOf(q).toExtend<Uniquery<IssueOwn, PlainNav>>()
   })
 
   it('readonly to-many nav arrays type their operands through the element', () => {

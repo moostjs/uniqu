@@ -37,6 +37,7 @@ export type {
   AggregateResult,
   ResolveAlias,
   ValidGroupBy,
+  ValidAggSort,
   AggregateStage,
   NestedAggregateControls,
   NestedAggregateQuery,
