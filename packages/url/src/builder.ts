@@ -19,6 +19,7 @@ import {
   resolveAlias,
   walkFilter,
 } from '@uniqu/core'
+import { numberToPlain } from './numbers'
 
 /**
  * Build a URL query string from a Uniquery object.
@@ -193,30 +194,6 @@ function percentEncode(str: string, unsafe: RegExp): string {
 
 function quote(str: string): string {
   return `'${percentEncode(str.replace(/\\/g, '\\\\').replace(/'/g, "\\'"), VALUE_UNSAFE_RE)}'`
-}
-
-const EXPONENT_RE = /^(-?)(\d+)(?:\.(\d+))?e([+-]\d+)$/u
-
-/**
- * Plain-decimal text of a finite number. `String(n)` switches to exponent form
- * (`1e+21`, `1.5e-7`), which the lexer reads as a bare word, not a number. The
- * digits of the shortest round-trip form are shifted instead (string work, no
- * `toFixed` rounding), so the number survives `parseUrl`.
- */
-// Differs from `fmtNumber` in @uniqu/core's arith.ts on purpose: that one keeps exponent
-// form (shorter, read by the arithmetic parser); a filter value must lex as a number.
-function numberToPlain(n: number): string {
-  const s = String(n)
-  // Fast path: only exponent forms need rewriting.
-  if (!s.includes('e')) return s
-  const m = EXPONENT_RE.exec(s)
-  if (!m) return s
-  const [, sign, int, frac = '', exp] = m
-  const digits = int + frac
-  const point = int.length + Number(exp)
-  if (point <= 0) return `${sign}0.${'0'.repeat(-point)}${digits}`
-  if (point >= digits.length) return `${sign}${digits}${'0'.repeat(point - digits.length)}`
-  return `${sign}${digits.slice(0, point)}.${digits.slice(point)}`
 }
 
 function serializeNumber(value: number): string {

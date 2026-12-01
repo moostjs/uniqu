@@ -163,6 +163,7 @@ age>=18&age<=30  → { age: { $gte: 18, $lte: 30 } }
 | Syntax | Type | Examples |
 |--------|------|---------|
 | Bare number | `number` | `42`, `-3.14`, `0` |
+| Bare number a JS number would round | `string` (its text) | `9007199254740993`, `-9223372036854775808`, `12345678901234567.89` |
 | Leading zero | `string` | `007`, `00`, `01` |
 | `true` / `false` | `boolean` | `flag=true` |
 | `null` | `null` | `deleted=null` |
@@ -172,7 +173,16 @@ age>=18&age<=30  → { age: { $gte: 18, $lte: 30 } }
 | Bare local date-time | `string` | `hour=2026-03-29T14:00`, `at>=2026-03-29T14:00:30` |
 | `/pattern/flags` | `string` | `name~=/^Jo/i` |
 
-A bare value is a number, boolean or `null` only when the whole word is one (`nullable`, `1.5.3`, `5-3` and `2026-01-01` are strings). A leading `-` is a negative number (`a>-5`); a value starting or ending with `-` (`-x`, `x-`) and a hyphenated field name are a `SyntaxError` — quote the value (`'-x'`). There is no date type: a bare date is the string `'2026-01-01'`, and a bare `YYYY-MM-DDTHH:MM[:SS]` (an `'hour'` bucket label) the string `'2026-03-29T14:00'`. Any other value with `:` (`Z`, fractions, offsets: `'2026-03-29T14:00:00.000Z'`) must be quoted.
+A bare value is a number, boolean or `null` only when the whole word is one (`nullable`, `1.5.3`, `5-3` and `2026-01-01` are strings). There is no exponent form: `1e5` is the string `'1e5'`. A leading `-` is a negative number (`a>-5`); a value starting or ending with `-` (`-x`, `x-`) and a hyphenated field name are a `SyntaxError` — quote the value (`'-x'`). There is no date type: a bare date is the string `'2026-01-01'`, and a bare `YYYY-MM-DDTHH:MM[:SS]` (an `'hour'` bucket label) the string `'2026-03-29T14:00'`. Any other value with `:` (`Z`, fractions, offsets: `'2026-03-29T14:00:00.000Z'`) must be quoted.
+
+A bare number becomes a JS number only when the number holds it exactly; otherwise it stays its text, so a 64-bit id or an exact decimal reaches the server with every digit:
+
+- an integer is a number within ±(2^53 − 1) (`Number.isSafeInteger`); beyond that it is text, 2^53 itself included (`9007199254740992`, which 2^53 + 1 also rounds to);
+- a fraction is a number when the double reads back as the same digits; within the normal double range any 15 significant digits do, and so does `0.30000000000000004`. Otherwise it is text: `12345678901234567.89`, `0.12345678901234567`, and a literal too small for a double to keep its digits (one that underflows to `0`, or a subnormal that loses digits). Trailing fraction zeros do not count (`1.50` and `1.5000000000000000000` are `1.5`), and the text is kept as written.
+
+A consumer comparing such a value with a number field converts the text back to a number; one storing exact values (a 64-bit integer, a decimal) uses the text as is. Quote a value to always get a string (`id='42'`).
+
+This rule ships in 0.3.0. With the `@atscript/db` packages, use 0.1.209 or later: their MongoDB and in-memory adapters convert a numeric-string comparand for a `number` field.
 
 ### Percent Encoding
 
@@ -656,7 +666,7 @@ All features are supported:
 - Custom control values (`$search`, `$relevance`, any `$<custom>`) are percent-encoded for the same characters plus `'` — `"Maison & O'Brien #1"` becomes `$search=Maison %26 O%27Brien %231`. Up to 0.1.8 they were written raw, so a search term containing `&`, `%` or `'` broke the URL
 - A `$with` body gets one extra level of `%` encoding, matching the extra decode on parse; so does a `$from` body, which is written first among the controls (`$from=( … )`). A `$from` holding a control the URL cannot carry inside it (`$sort`, `$limit`, a nested `$from`, …), and a `$from` inside a `$with` relation, throw a `TypeError`
 - A `countDistinct` field list is written `countDistinct(a,b)`. A `$where` is written inside the call after a `|` (`count(*|status=open):open`, `sum(price*qty|paid=true):rev`). A condition needs a `$as` (without one it throws a `TypeError`), an always-true condition (`{}`) is dropped, and one that matches no row (`{ $or: [] }`) throws a `TypeError`
-- Numbers are written as plain decimals: a finite number whose `String(n)` is in exponent form (`1e21`, `1.5e-7`) is expanded digit by digit (`1000000000000000000000`, `0.00000015`), so it parses back as the same number. `NaN`, `Infinity` and `-Infinity` throw a `TypeError` (`Filter value for "price" is not a finite number (NaN); it cannot be expressed in a URL`) instead of turning into the strings `"NaN"` / `"Infinity"`
+- Numbers are written as plain decimals: a finite number whose `String(n)` is in exponent form (`1e21`, `1.5e-7`) is expanded digit by digit (`1000000000000000000000`, `0.00000015`), so it parses back as the same number — except an integer beyond ±(2^53 − 1) (`1e21`, `Number.MAX_VALUE`), which parses back as its text (see [Literal Types](#literal-types)). `NaN`, `Infinity` and `-Infinity` throw a `TypeError` (`Filter value for "price" is not a finite number (NaN); it cannot be expressed in a URL`) instead of turning into the strings `"NaN"` / `"Infinity"`
 - An empty `$in` / `$nin` is written `field{}` / `field!{}`
 - Arithmetic is written `fn(<arith>):alias` and `expr(<arith>):alias` (alias required: an expression without `$as` throws a `TypeError`; `+` is written `%2B`, see above); `$rowOrder` is written like `$sort`
 - `$nulls` is written as a `:first` / `:last` suffix on each `$sort` / `$rowOrder` key it names (`$sort=-amount:last`); an entry for a key that is not ordered by has no effect and is dropped. A placement other than `'first'` / `'last'`, or an ordered field containing `:` without a placement, throws a `TypeError`

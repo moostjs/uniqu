@@ -805,11 +805,12 @@ export interface ResolveNestedOptions {
   /** Allowed aggregate `$fn` names at both levels. Default: any name. */
   fns?: readonly string[]
   /**
-   * Whether a table field holds numbers. With it, inner `$groupBy` keys and inner
-   * `min` / `max` / `first` / `last` columns get a known {@link InnerColumn.numeric}, so the
-   * outer `sum` / `avg` / arithmetic checks cover them too. It must return `undefined` for a
-   * field the request may not see (the answer shows in the issues), and the inner level's
-   * capability gate must run before {@link resolveNested}.
+   * Whether a table field holds numbers. With it, inner `$groupBy` keys and inner aggregate
+   * columns other than counts get the {@link InnerColumn.numeric} of their field, so the
+   * outer `sum` / `avg` / arithmetic checks cover them too. Without it only counts,
+   * expressions (numbers) and bucket labels (not numbers) are known. It must return
+   * `undefined` for a field the request may not see (the answer shows in the issues), and
+   * the inner level's capability gate must run before {@link resolveNested}.
    */
   isNumericField?: (field: string) => boolean | undefined
 }
@@ -842,16 +843,17 @@ export type NestedResolution =
     }
   | { ok: false; issues: QueryIssue[] }
 
-const NUMERIC_AGGREGATES: readonly unknown[] = ['count', 'countDistinct', 'sum', 'avg']
 const ARITH_FNS: readonly unknown[] = ['sum', 'avg']
 
-/** Whether an aggregate's result is numeric: `true` / `false`, `undefined` when it depends on the schema. */
+/**
+ * Whether an aggregate's result is numeric: `true` / `false`, `undefined` when it depends on the schema.
+ * Counts are numbers. Any other known aggregate holds numbers exactly when its field does (a `sum`
+ * of a decimal kept as text is text); a custom function is unknown.
+ */
 function aggregateNumeric(entry: AggregateExpr, isNumericField?: (field: string) => boolean | undefined): boolean | undefined {
-  if (NUMERIC_AGGREGATES.includes(entry.$fn)) return true
-  if (isRowOrderFn(entry.$fn) || entry.$fn === 'min' || entry.$fn === 'max') {
-    return typeof entry.$field === 'string' ? isNumericField?.(entry.$field) : undefined
-  }
-  return undefined
+  if (entry.$fn === 'count' || entry.$fn === 'countDistinct') return true
+  if (!isAggregateFn(entry.$fn) || typeof entry.$field !== 'string') return undefined
+  return isNumericField?.(entry.$field)
 }
 
 /** The names a well-formed filter reads, with the relational-predicate keys flagged. Never throws. */
@@ -885,8 +887,8 @@ function filterNames(filter: unknown): { names: string[]; relations: string[] } 
  * - the outer result columns have distinct names: no `$select` alias equal to a `$groupBy`
  *   key or to another alias (`AGG_NESTED_DUPLICATE_COLUMN`);
  * - outer `sum` / `avg`, expression operands and bucket sources are not inner columns known
- *   to hold no numbers (`AGG_NESTED_NOT_NUMERIC`; bucket labels, plus whatever
- *   `isNumericField` rules out);
+ *   to hold no numbers (`AGG_NESTED_NOT_NUMERIC`; bucket labels, plus keys and aggregates
+ *   other than counts over a field `isNumericField` rules out);
  * - the outer level passes {@link resolveBuckets} with the inner columns as its fields.
  *
  * The level checks of {@link resolveBuckets} keep their own codes: a bucket or expression

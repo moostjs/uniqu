@@ -300,6 +300,113 @@ describe('parseUrl – literal typing edge-cases', () => {
   })
 })
 
+describe('parseUrl – number literals a double would round stay text', () => {
+  const x = (literal: string) => (parseUrl(`x=${literal}`).filter as Record<string, unknown>).x
+
+  // Why: 2^53 − 1 is the last integer a double holds unambiguously; it must stay a number.
+  it('the safe-integer edges are numbers', () => {
+    expect(x('9007199254740991')).toBe(9007199254740991)
+    expect(x('-9007199254740991')).toBe(-9007199254740991)
+  })
+
+  // Why: a double rounds `9007199254740993` to …992. 2^53 itself is text as well: it is also
+  // what 2^53 + 1 rounds to, and a 64-bit field needs a value it can trust.
+  it('integers beyond ±(2^53 − 1) keep their text', () => {
+    for (const s of [
+      '9007199254740992',
+      '9007199254740993',
+      '-9007199254740992',
+      '-9223372036854775808',
+      '9223372036854775807',
+      '100000000000000000000',
+    ]) {
+      expect(x(s)).toBe(s)
+    }
+  })
+
+  // Why: any 15 significant digits survive a double, and a 16-digit literal survives when the
+  // number reads back as the same digits; only one a double changes keeps its text.
+  it('15 significant digits are a number; more stay text when the number would change them', () => {
+    expect(x('123456789012345')).toBe(123456789012345)
+    expect(x('0.123456789012345')).toBe(0.123456789012345)
+    expect(x('-1234567890.12345')).toBe(-1234567890.12345)
+    expect(x('1234567890123456')).toBe(1234567890123456)
+    expect(x('0.1234567890123456')).toBe(0.1234567890123456)
+    expect(x('0.30000000000000004')).toBe(0.30000000000000004)
+    expect(x('9.999999999999999')).toBe('9.999999999999999')
+    expect(x('0.12345678901234567')).toBe('0.12345678901234567')
+  })
+
+  // Why: a decimal written with many digits must reach the consumer exactly as typed.
+  it('decimals with many digits keep their text, as written', () => {
+    for (const s of [
+      '12345678901234567.89',
+      '-12345678901234567.89',
+      '0.1000000000000000055511151231257827',
+      '12345.000000000000001',
+      '9007199254740993.000',
+    ]) {
+      expect(x(s)).toBe(s)
+    }
+  })
+
+  // Why: trailing fraction zeros and leading zeros of a small fraction carry no digits a double
+  // could lose, so these are ordinary numbers.
+  it('trailing fraction zeros and small magnitudes do not count as digits', () => {
+    expect(x('1.50')).toBe(1.5)
+    expect(x('1.5000000000000000000')).toBe(1.5)
+    expect(x('7.0000000000000000')).toBe(7)
+    expect(x('0.000000000000000001')).toBe(1e-18)
+    expect(x('0.0000000000000002220446049250313')).toBe(Number.EPSILON)
+  })
+
+  // Why: a double cannot keep the digits of a literal that underflows to 0 or of a subnormal past
+  // its precision; one whose digits survive stays a number.
+  it('below the normal double range, only a literal that reads back is a number', () => {
+    const tiny = (zeros: number, digits: string) => `0.${'0'.repeat(zeros)}${digits}`
+    expect(x(tiny(400, '1'))).toBe(tiny(400, '1'))
+    expect(x(tiny(320, '123456789'))).toBe(tiny(320, '123456789'))
+    expect(x(tiny(320, '1'))).toBe(Number(tiny(320, '1')))
+  })
+
+  // Why: short literals (sign included) are always ordinary numbers.
+  it('ordinary literals are numbers', () => {
+    expect(parseUrl('a=42&b=-3.14&c=0&d=-0.25&e=1.5').filter).toEqual({ a: 42, b: -3.14, c: 0, d: -0.25, e: 1.5 })
+    expect(Object.is(x('-0'), -0)).toBe(true)
+  })
+
+  // Why: the grammar has no exponent, so these are bare words.
+  it('exponent notation stays a string', () => {
+    expect(parseUrl('a=1e5&b=1e21&c=1.5e-7').filter).toEqual({ a: '1e5', b: '1e21', c: '1.5e-7' })
+  })
+
+  // Why: a quoted literal is always text, whatever its digits.
+  it('quoted numbers stay strings', () => {
+    expect(parseUrl("a='42'&b='9007199254740993'&c='0.30000000000000004'").filter).toEqual({
+      a: '42',
+      b: '9007199254740993',
+      c: '0.30000000000000004',
+    })
+  })
+
+  // Why: every literal position goes through the same rule.
+  it('applies in lists, ranges, comparisons, relational predicates and $having', () => {
+    expect(parseUrl('id{9007199254740993,5}').filter).toEqual({ id: { $in: ['9007199254740993', 5] } })
+    expect(parseUrl('id!{9007199254740993}').filter).toEqual({ id: { $nin: ['9007199254740993'] } })
+    expect(parseUrl('9007199254740993<id<=9223372036854775807').filter).toEqual({
+      id: { $gt: '9007199254740993', $lte: '9223372036854775807' },
+    })
+    expect(parseUrl('id!=9007199254740993&n>=12345678901234567.89').filter).toEqual({
+      id: { $ne: '9007199254740993' },
+      n: { $gte: '12345678901234567.89' },
+    })
+    expect(parseUrl('order=$some(id=9007199254740993)').filter).toEqual({ order: { $some: { id: '9007199254740993' } } })
+    expect(parseUrl('$groupBy=g&$select=g,sum(v):total&$having=total>9007199254740993').controls.$having).toEqual({
+      total: { $gt: '9007199254740993' },
+    })
+  })
+})
+
 describe('parseUrl – error cases', () => {
   it('double equals should throw', () => {
     expect(() => parseUrl('name==John')).toThrow()

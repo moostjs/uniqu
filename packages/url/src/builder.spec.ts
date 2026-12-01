@@ -1493,17 +1493,21 @@ describe('buildUrl – exponent-form numbers', () => {
   for (const [n, plain] of cases) {
     it(`${n} is written as plain decimal`, () => {
       expect(buildUrl({ filter: { x: n } })).toBe(`x=${plain}`)
-      expect(roundTrip({ filter: { x: n } }).filter).toEqual({ x: n })
-      expect(roundTripViaUrl({ filter: { x: n } }).filter).toEqual({ x: n })
+      // Every integer case is beyond ±(2^53 − 1): it parses back as its text (a long's digits
+      // must survive the parser); every fraction parses back as the same number.
+      const back = Number.isInteger(n) ? plain : n
+      expect(roundTrip({ filter: { x: n } }).filter).toEqual({ x: back })
+      expect(roundTripViaUrl({ filter: { x: n } }).filter).toEqual({ x: back })
     })
   }
 
-  it('round-trips Number.MAX_VALUE, -Number.MAX_VALUE and Number.MIN_VALUE', () => {
+  it('writes ±Number.MAX_VALUE, ±Number.MIN_VALUE and Number.EPSILON without exponent', () => {
     for (const n of [Number.MAX_VALUE, -Number.MAX_VALUE, Number.MIN_VALUE, -Number.MIN_VALUE, Number.EPSILON]) {
       const url = buildUrl({ filter: { x: n } })
       expect(url).not.toMatch(/e/i)
       expect(url).not.toContain('+')
-      expect(parseUrl(url).filter).toEqual({ x: n })
+      // MAX_VALUE is an integer far beyond 2^53, so its text comes back; the fractions round-trip.
+      expect(parseUrl(url).filter).toEqual({ x: Number.isInteger(n) ? url.slice('x='.length) : n })
     }
     expect(buildUrl({ filter: { x: Number.MAX_VALUE } })).toBe(`x=17976931348623157${'0'.repeat(292)}`)
   })
@@ -1511,7 +1515,27 @@ describe('buildUrl – exponent-form numbers', () => {
   it('applies inside lists, comparisons and $having', () => {
     expect(buildUrl({ filter: { x: { $in: [1e21, 2] } } })).toBe('x{1000000000000000000000,2}')
     expect(buildUrl({ filter: { x: { $lt: 1e-7 } } })).toBe('x<0.0000001')
-    expect(roundTrip({ controls: { $having: { n: { $gt: 1e21 } } } }).controls.$having).toEqual({ n: { $gt: 1e21 } })
+    expect(roundTrip({ controls: { $having: { n: { $gt: 1e-7 } } } }).controls.$having).toEqual({ n: { $gt: 1e-7 } })
+    expect(roundTrip({ controls: { $having: { n: { $gt: 1e21 } } } }).controls.$having).toEqual({
+      n: { $gt: '1000000000000000000000' },
+    })
+  })
+
+  // Why: a client computes doubles (0.1 + 0.2, 100 * 1.1); their 16–17 digit text must still
+  // reach the server as numbers, or a typed comparison there would see a string.
+  it('round-trips a computed double with 16 or 17 significant digits as a number', () => {
+    for (const n of [0.1 + 0.2, 100 * 1.1, 1 / 3, -2 / 3, 9007199254740991, Number.MIN_SAFE_INTEGER]) {
+      expect(roundTrip({ filter: { x: n } }).filter).toEqual({ x: n })
+      expect(roundTripViaUrl({ filter: { x: { $in: [n] } } }).filter).toEqual({ x: { $in: [n] } })
+    }
+  })
+
+  // Why: a long held as a string must reach the server with all its digits; the builder quotes
+  // it (it looks like a number), and an unquoted one would stay text too.
+  it('keeps a 64-bit integer string a string', () => {
+    const q = { filter: { id: '9007199254740993', big: { $in: ['-9223372036854775808', '9223372036854775807'] } } }
+    expect(buildUrl(q)).toBe("id='9007199254740993'&big{'-9223372036854775808','9223372036854775807'}")
+    expect(roundTrip(q).filter).toEqual(q.filter)
   })
 
   it('leaves ordinary numbers alone', () => {

@@ -269,7 +269,7 @@ Two `$select` entry kinds use it; both require `$as`:
 { $expr: { $op: '/', $args: ['est', 'open'] }, $as: 'avgEst' }                  // SelectArithExpr: group-level
 ```
 
-A row-level expression's names are fields of the row. A group-level expression's names are the aliases of other numeric entries (aggregates, `first` / `last`, other expressions, in any order, without cycles) or plain `$groupBy` fields; it is evaluated after grouping, and an inline aggregate call (`sum(a)/count(*)`) is not part of the grammar. Both entry kinds are valid in grouped queries only, and an expression alias cannot be a `$groupBy` entry. Results are typed `number | null` in `AggregateResult`. `isAggregateOfExpr` and `isSelectArithExpr` tell the kinds apart (`isAggregateExpr` stays strict: it needs a `$field` that is a string or a list of strings). `NumericKeys<T>` lists the number-valued keys of `T`.
+A row-level expression's names are fields of the row. A group-level expression's names are the aliases of other numeric entries (aggregates, `first` / `last`, other expressions, in any order, without cycles) or plain `$groupBy` fields; it is evaluated after grouping, and an inline aggregate call (`sum(a)/count(*)`) is not part of the grammar. Both entry kinds are valid in grouped queries only, and an expression alias cannot be a `$groupBy` entry. Results are typed `number | null` in `AggregateResult`. `isAggregateOfExpr` and `isSelectArithExpr` tell the kinds apart (`isAggregateExpr` stays strict: it needs a `$field` that is a string or a list of strings). `NumericKeys<T>` lists the number-valued keys of `T`. In a typed `$select` (`SelectExpr<T>`, and the measures of `AggregateControls` / `AggregateStage`), a row-level expression reads only fields that hold numbers: a field held as a string, such as an exact decimal or a 64-bit `long`, is a compile error as an operand (arithmetic runs in doubles), while a plain `sum` / `avg` / `min` / `max` over it stays allowed. A timestamp is a plain `number` to the types, so a consumer that refuses timestamp operands does so at run time only. A typed table with no number field has no operand to offer (number literals only); an untyped table accepts any name.
 
 One grammar serves JSON users and the URL:
 
@@ -438,7 +438,7 @@ aggregate({
 })
 ```
 
-A plain field keeps its type. `count` and `countDistinct` are `number`. `min` / `max` / `first` / `last` keep the field's type, and so do `sum` / `avg` over a field that is not a number: a decimal held as a string sums to a string. Over a number field or an untyped one, `sum` / `avg` are `number`. Expressions are `number | null`. `ValidAggSort` checks single-level queries; the outer `$sort` of a two-level query is not checked by type.
+A plain field keeps its type. `count` and `countDistinct` are `number`. `min` / `max` / `first` / `last` keep the field's type, and so do `sum` / `avg` over a field that is not a number: a decimal or a `long` held as a string sums to a string. Over a number field or an untyped one, `sum` / `avg` are `number`. Expressions are `number | null`. `ValidAggSort` checks single-level queries; the outer `$sort` of a two-level query is not checked by type.
 
 #### Two-level aggregates (`$from`)
 
@@ -488,20 +488,22 @@ const query: NestedAggregateQuery<Ticket> = {
 | `AGG_NESTED_UNGROUPED` | the inner `$groupBy` is missing or empty |
 | `AGG_NESTED_DUPLICATE_COLUMN` | two inner columns share a name: an alias equal to a `$groupBy` key, or two equal aliases (`count(*)` twice defaults to `count_star` twice). Likewise for the outer result columns |
 | `AGG_NESTED_UNKNOWN_COLUMN` | the outer level reads a name that is not an inner column, a plain outer `$select` entry is not an outer `$groupBy` key, or its `$having` / `$sort` names something that is not an outer column. The message is the same whether or not the name is a table field, so it cannot be used to probe the schema |
-| `AGG_NESTED_NOT_NUMERIC` | outer `sum` / `avg`, an expression operand or a bucket source is an inner column known not to hold numbers: a bucket label, or a key / `min` / `max` / `first` / `last` column over a field that `isNumericField` rules out |
+| `AGG_NESTED_NOT_NUMERIC` | outer `sum` / `avg`, an expression operand or a bucket source is an inner column known not to hold numbers: a bucket label, or a key or a `sum` / `avg` / `min` / `max` / `first` / `last` column over a field that `isNumericField` rules out |
 | `AGG_ALIAS_COLLISION` | (from the level checks of `resolveBuckets`, not a `NestedIssueCode`) an inner bucket or expression alias equal to a table field (`isField`), an outer one equal to an inner column, or a `$groupBy` entry that names an expression alias. Duplicate columns are `AGG_NESTED_DUPLICATE_COLUMN` |
 
-The inner level's own issues (an unknown unit, a missing `$rowOrder`, …) keep their `resolveBuckets` messages under a `$from.` path (`$from.$select`). Outer issues use the plain control path. Options: `isField` (the table's fields, for inner alias collisions, as in `resolveBuckets`), `fns` (allowed functions at both levels), and `isNumericField(field)` so the numeric check also covers keys and `min` / `max` / `first` / `last` columns. Field capabilities and schema types stay the caller's rules, as for single-level queries: run the inner level's capability gate **before** `resolveNested`, and have `isNumericField` return `undefined` for a field the request may not see (a `true` / `false` answer shows in the issues and would reveal the field's type). `resolveNested` never throws on malformed controls; every problem is an issue.
+The inner level's own issues (an unknown unit, a missing `$rowOrder`, …) keep their `resolveBuckets` messages under a `$from.` path (`$from.$select`). Outer issues use the plain control path. Options: `isField` (the table's fields, for inner alias collisions, as in `resolveBuckets`), `fns` (allowed functions at both levels), and `isNumericField(field)` so the numeric check also covers keys and `sum` / `avg` / `min` / `max` / `first` / `last` columns: such a column holds numbers exactly when its field does. Without `isNumericField` only counts and expressions (numbers) and bucket labels (not numbers) are known, and nothing else is refused as not numeric. Field capabilities and schema types stay the caller's rules, as for single-level queries: run the inner level's capability gate **before** `resolveNested`, and have `isNumericField` return `undefined` for a field the request may not see (a `true` / `false` answer shows in the issues and would reveal the field's type). `resolveNested` never throws on malformed controls; every problem is an issue.
 
 `computeInsights` follows the levels and fails closed. For a query with `$from` at the top level, it reports the `filter`, the inner level's fields, and every root name that is not a computed alias of either level, with its usual operator. Inner `$groupBy` keys are table fields anyway, and an engine that ignored `$from` would read any other root name from the table. Inner and outer aliases are not reported. A gate that checks insights against the table is therefore safe even for a consumer that never calls `resolveNested`. A `$from` inside a `$with` relation (or a `$from` that is not an object) is not treated as a level: everything is reported, plus the marker `'$from' => { '$from' }`.
 
-Types: `NestedAggregateQuery<T, D, M>` / `NestedAggregateControls<T, D, M>` (`$from: AggregateStage<T, D, M>`, outer names typed `string`), and `AggregateControls.$from?: never`, so a two-level query never matches a single-level signature. `StageRow<T, Stage>` is the inner row type (its `$groupBy` dimensions plus its `$select` entries) and `NestedAggregateResult<T, Q>` the outer row. `ValidNested<T, Q>` is the `ValidGroupBy` of a two-level query: it rejects an inner `$groupBy` entry that is neither a dimension nor an inner bucket alias, outer names that are not inner columns (including `$where` keys and field lists), and `sum` / `avg` / expression operands over non-numeric inner columns (an inner `sum` / `avg` of a decimal is a string column, so an outer `sum` / `avg` over it needs a cast):
+Types: `NestedAggregateQuery<T, D, M>` / `NestedAggregateControls<T, D, M>` (`$from: AggregateStage<T, D, M>`, outer names typed `string`), and `AggregateControls.$from?: never`, so a two-level query never matches a single-level signature. `StageRow<T, Stage>` is the inner row type (its `$groupBy` dimensions plus its `$select` entries) and `NestedAggregateResult<T, Q>` the outer row. `ValidNested<T, Q>` is the `ValidGroupBy` of a two-level query: it rejects an inner `$groupBy` entry that is neither a dimension nor an inner bucket alias, outer names that are not inner columns (including `$where` keys and field lists), and `sum` / `avg` / expression operands over non-numeric inner columns:
 
 ```ts
 declare function aggregate<const Q extends NestedAggregateQuery<Ticket>>(
   q: Q & ValidNested<Ticket, Q>,
 ): NestedAggregateResult<Ticket, Q>[]
 ```
+
+An inner `sum` / `avg` of a decimal or a `long` (held as a string) is a string column: an outer `sum` / `avg` / expression over it is a compile error, and `resolveNested` refuses it at run time too when `isNumericField` rules the field out (`AGG_NESTED_NOT_NUMERIC`). `min` / `max` / `count` over such a column are fine; compute an exact total in a one-level query.
 
 ## Type-Safe Filters
 
@@ -723,8 +725,8 @@ const insights = getInsights(query)
 | `Uniquery<T>` | `{ name?, filter, controls, insights? }` — root query (no name) or nested relation (with name) |
 | `TypedWithRelation<Nav>` | Typed `$with` entry — `keyof Nav & string` or object with filter/controls typed by the target (optional / nullable nav props unwrapped) |
 | `WithRelation` | Untyped `$with` relation with `{ name: string, filter?, controls?, insights? }` |
-| `AggregateSelectExpr<D, M, W>` | Aggregate allowed in a typed `$select` — `count` over a measure or `'*'`, `countDistinct` over dimensions or measures (one or a list), the rest over a measure; `W` types `$where` |
-| `AggregateControls<T, D, M>` | Typed aggregate controls — `$groupBy` required, `$with` and `$from` forbidden, `$select` constrained to dimensions, `AggregateSelectExpr<D, M, FilterExpr<T>>` and buckets |
+| `AggregateSelectExpr<D, M, W, N>` | Aggregate allowed in a typed `$select` — `count` over a measure or `'*'`, `countDistinct` over dimensions or measures (one or a list), the rest over a measure; `W` types `$where`; `N` (default `M`) names the operands of a row-level expression |
+| `AggregateControls<T, D, M>` | Typed aggregate controls — `$groupBy` required, `$with` and `$from` forbidden, `$select` constrained to dimensions, `AggregateSelectExpr<D, M, FilterExpr<T>, N>` with the number measures as `N` (none for a typed table without a number field) and buckets |
 | `AggregateStage<T, D, M>` | The inner level of a two-level aggregate (`$from`): `$groupBy`, `$select`, `$having`, `$rowOrder`, `$nulls` |
 | `NestedAggregateControls<T, D, M>` / `NestedAggregateQuery<T, D, M>` | Two-level aggregate: `$from` plus the outer controls over inner columns |
 | `StageRow<T, Stage>` / `NestedAggregateResult<T, Q>` | Inner row type / outer result row type of a two-level aggregate |
@@ -732,7 +734,7 @@ const insights = getInsights(query)
 | `ValidAggSort<T, Q>` | Signature check for single-level aggregates: each `$sort` key is a `$groupBy` key or a `$select` field or alias |
 | `ValidNested<T, Q>` | Signature check for two-level aggregates: inner `$groupBy`, outer names against inner columns, numeric operands |
 | `AggregateQuery<T, D, M>` | Typed aggregate query — `{ filter?, controls, insights? }` with dimension/measure constraints |
-| `AggregateResult<T, Select>` | Infer result row type from `$select` — dimensions preserve original types, aggregates → `number` (min/max/first/last preserve the field type, and so do sum/avg over a field that is not a number, such as a decimal string), expressions → `number \| null` |
+| `AggregateResult<T, Select>` | Infer result row type from `$select` — dimensions preserve original types, aggregates → `number` (min/max/first/last preserve the field type, and so do sum/avg over a field that is not a number, such as a decimal or `long` string), expressions → `number \| null` |
 | `ResolveAlias<A>` | Resolve the output alias of an `AggregateExpr` — uses `$as` if provided, otherwise `{fn}_{field}` (a field list joined with `_`) |
 | `InsightOp` | `ComparisonOp \| RelationOp \| '$select' \| '$order' \| '$with' \| '$groupBy' \| '$having' \| AggregateFn \| string` (plus the unreadable-control markers, see [Lazy Insights](#lazy-insights)) |
 | `UniqueryInsights` | `Map<string, Set<InsightOp>>` |

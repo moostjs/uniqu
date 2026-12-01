@@ -38,7 +38,7 @@ describe('resolveNested — success', () => {
     expect(res.outer).toEqual({ buckets: [], exprs: [] })
   })
 
-  it('isNumericField types keys and min/max/first/last columns', () => {
+  it('isNumericField types keys and aggregate columns other than counts', () => {
     const res = resolveNested(daily, { isNumericField: (f) => f === 'createdAt' })
     expect(res.ok).toBe(true)
     if (res.ok) {
@@ -352,6 +352,85 @@ describe('resolveNested — shape errors', () => {
       $select: [{ $fn: 'sum', $field: 'status', $as: 'a' }, { $fn: 'avg', $field: 'lastTitle', $as: 'b' }],
     })
     expect(res.ok).toBe(true)
+  })
+
+  /** Per-region sums of exact (decimal / long, held as text) and number fields; `qty` is the only number field. */
+  const exactSums = (outer: unknown[], groupBy?: string[]) => ({
+    $from: {
+      $groupBy: ['region'],
+      $select: [
+        { $fn: 'sum', $field: 'total', $as: 'revenue' },
+        { $fn: 'avg', $field: 'views', $as: 'avgViews' },
+        { $fn: 'sum', $field: 'qty', $as: 'units' },
+        { $fn: 'count', $field: '*', $as: 'n' },
+      ],
+    },
+    $select: outer,
+    ...(groupBy && { $groupBy: groupBy }),
+  })
+  const numberFields = { isNumericField: (f: string) => f === 'qty' }
+
+  // Why: an inner sum / avg of a decimal or long is exact text, not a number, so summing or
+  // averaging it again (or doing arithmetic on it) would run through doubles; refuse it.
+  it('AGG_NESTED_NOT_NUMERIC: an outer sum / avg / arithmetic over an inner sum / avg of a non-number field', () => {
+    const issues = issuesOf(
+      resolveNested(
+        exactSums(
+          [
+            'avgViews',
+            { $fn: 'sum', $field: 'revenue', $as: 'a' },
+            { $fn: 'avg', $field: 'revenue', $as: 'b' },
+            { $fn: 'sum', $expr: { $op: '*', $args: ['revenue', 2] }, $as: 'c' },
+            { $fn: 'max', $field: 'units', $as: 'top' },
+            { $expr: { $op: '+', $args: ['avgViews', 'top'] }, $as: 'e' },
+          ],
+          ['avgViews'],
+        ),
+        numberFields,
+      ),
+    )
+    expect(issues).toEqual([
+      { path: '$select', message: 'sum() needs a numeric column — "revenue" does not hold numbers', code: 'AGG_NESTED_NOT_NUMERIC' },
+      { path: '$select', message: 'avg() needs a numeric column — "revenue" does not hold numbers', code: 'AGG_NESTED_NOT_NUMERIC' },
+      { path: '$select', message: 'sum(<expression>) needs a numeric column — "revenue" does not hold numbers', code: 'AGG_NESTED_NOT_NUMERIC' },
+      { path: '$select', message: 'Expression "e" needs a numeric column — "avgViews" does not hold numbers', code: 'AGG_NESTED_NOT_NUMERIC' },
+    ])
+  })
+
+  // Why: the refusal is about sums of non-number fields only — a sum of a number field and a
+  // count stay valid operands, and min / max / count / countDistinct read any column.
+  it('an inner sum of a number field, a count, and non-arithmetic reads of an exact sum still pass', () => {
+    const res = resolveNested(
+      exactSums([
+        { $fn: 'sum', $field: 'units', $as: 'a' },
+        { $fn: 'avg', $field: 'n', $as: 'b' },
+        { $expr: { $op: '/', $args: ['a', 'b'] }, $as: 'c' },
+        { $fn: 'max', $field: 'revenue', $as: 'topRevenue' },
+        { $fn: 'countDistinct', $field: 'avgViews', $as: 'd' },
+      ]),
+      numberFields,
+    )
+    expect(res.ok).toBe(true)
+    if (res.ok) {
+      expect(res.columns).toEqual([
+        { name: 'region', kind: 'key', numeric: false },
+        { name: 'revenue', kind: 'aggregate', numeric: false },
+        { name: 'avgViews', kind: 'aggregate', numeric: false },
+        { name: 'units', kind: 'aggregate', numeric: true },
+        { name: 'n', kind: 'aggregate', numeric: true },
+      ])
+    }
+  })
+
+  // Why: without a schema (or for a field the request may not see) the kind of a sum is
+  // unknown, so it is neither refused nor reported numeric — no answer reveals a field's type.
+  it('an inner sum is of unknown kind without an answer from isNumericField', () => {
+    const outer = [{ $fn: 'sum', $field: 'revenue', $as: 'a' }]
+    for (const opts of [{}, { isNumericField: () => undefined }]) {
+      const res = resolveNested(exactSums(outer), opts)
+      expect(res.ok).toBe(true)
+      if (res.ok) expect(res.columns.find((c) => c.name === 'revenue')).toEqual({ name: 'revenue', kind: 'aggregate' })
+    }
   })
 
   it('inner issues keep their messages under a $from. path; outer aliases cannot shadow inner columns', () => {

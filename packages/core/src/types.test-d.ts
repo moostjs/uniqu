@@ -645,6 +645,23 @@ describe('NumericKeys', () => {
     const loose: SelectExpr = [{ $fn: 'sum', $expr: 'anything', $as: 'x' }]
     expectTypeOf(loose).toExtend<SelectExpr>()
   })
+
+  // Why: the typed aggregate controls' rule — a typed table with no number field offers no
+  // operand (number literals only); only an untyped table falls back to any name.
+  it('allows only number literals in SelectExpr<T> for a typed table with no number field', () => {
+    // @ts-expect-error — `amount` is a decimal, and the table has no number operand
+    const bad: SelectExpr<Ledger> = [{ $fn: 'sum', $expr: 'amount', $as: 'x' }]
+    const ctl: UniqueryControls<Ledger> = {
+      // @ts-expect-error — `fee` is a long, in UniqueryControls.$select as well
+      $select: [{ $fn: 'avg', $expr: { $op: '*', $args: ['fee', 2] }, $as: 'x' }],
+    }
+    const literal: SelectExpr<Ledger> = ['amount', { $fn: 'sum', $expr: { $op: '*', $args: [2, 3] }, $as: 'x' }]
+    const anyTable: SelectExpr<any> = [{ $fn: 'sum', $expr: 'anything', $as: 'x' }]
+    void bad
+    void ctl
+    expectTypeOf(literal).toExtend<SelectExpr<Ledger>>()
+    expectTypeOf(anyTable).toExtend<SelectExpr<any>>()
+  })
 })
 
 describe('$nulls', () => {
@@ -921,5 +938,234 @@ describe('two-level aggregates (FW-42)', () => {
     // @ts-expect-error — $from is required
     const noFrom: NestedAggregateControls<Ticket> = { $select: [] }
     expectTypeOf(noFrom).toExtend<object>()
+  })
+})
+
+// ── `long` fields, numeric `$expr` operands, two-level exact sums ──
+
+/** atscript's `long` (a 64-bit integer kept as its digits) is declared `type long = string`. */
+type long = string
+
+interface Sale {
+  region: string
+  /** a decimal, held as a string */
+  total: string
+  /** a long, held as a string */
+  views: long
+  /** a nullable long */
+  refund: long | null
+  qty: number
+  price: number
+  /** a timestamp: a plain number to the types */
+  soldAt: number
+}
+
+/** A table with no number field: a uuid id, a decimal and a long. */
+interface Ledger {
+  id: string
+  /** a decimal, held as a string */
+  amount: string
+  fee: long
+}
+
+declare function aggregateSales<const Q extends AggregateQuery<Sale>>(
+  q: Q & ValidGroupBy<Sale, Q>,
+): Q['controls']['$select'] extends readonly (string | object)[]
+  ? AggregateResult<Sale, NonNullable<Q['controls']['$select']>>[]
+  : never
+
+declare function nestedSales<const Q extends NestedAggregateQuery<Sale>>(
+  q: Q & ValidNested<Sale, Q>,
+): NestedAggregateResult<Sale, Q>[]
+
+describe('AggregateResult over a long field', () => {
+  type Row = AggregateResult<
+    Sale,
+    [
+      { $fn: 'sum'; $field: 'views'; $as: 's' },
+      { $fn: 'avg'; $field: 'views'; $as: 'a' },
+      { $fn: 'min'; $field: 'views'; $as: 'lo' },
+      { $fn: 'max'; $field: 'views'; $as: 'hi' },
+      { $fn: 'sum'; $field: 'refund'; $as: 'r' },
+      { $fn: 'first'; $field: 'refund'; $as: 'f' },
+      { $fn: 'count'; $field: 'views'; $as: 'n' },
+      { $fn: 'countDistinct'; $field: 'views'; $as: 'nd' },
+    ]
+  >
+
+  // Why: a long is exact text on every adapter, so its sum / avg / min / max read back as text,
+  // the rule decimals follow; typing them `number` would invite `a + b` concatenation.
+  it('sum / avg / min / max / first keep the string type, nullable included', () => {
+    expectTypeOf<Row['s']>().toEqualTypeOf<string>()
+    expectTypeOf<Row['a']>().toEqualTypeOf<string>()
+    expectTypeOf<Row['lo']>().toEqualTypeOf<string>()
+    expectTypeOf<Row['hi']>().toEqualTypeOf<string>()
+    expectTypeOf<Row['r']>().toEqualTypeOf<string | null>()
+    expectTypeOf<Row['f']>().toEqualTypeOf<string | null>()
+  })
+
+  // Why: counting a long column is still a count.
+  it('count / countDistinct stay numbers', () => {
+    expectTypeOf<Row['n']>().toEqualTypeOf<number>()
+    expectTypeOf<Row['nd']>().toEqualTypeOf<number>()
+  })
+
+  // Why: the same typing must hold through a generic aggregate() signature.
+  it('infers through an aggregate() signature, under the default alias too', () => {
+    const rows = aggregateSales({
+      controls: { $groupBy: ['region'], $select: ['region', { $fn: 'sum', $field: 'views' }, { $fn: 'sum', $field: 'qty', $as: 'units' }] },
+    })
+    expectTypeOf(rows[0].sum_views).toEqualTypeOf<string>()
+    expectTypeOf(rows[0].units).toEqualTypeOf<number>()
+  })
+})
+
+describe('typed $expr operands are numeric measures', () => {
+  // Why: number measures are the operands the runtime accepts.
+  it('accepts number measures, in a node and bare', () => {
+    const ok: AggregateControls<Sale> = {
+      $groupBy: ['region'],
+      $select: [
+        { $fn: 'sum', $expr: { $op: '*', $args: ['price', 'qty'] }, $as: 'revenue' },
+        { $fn: 'max', $expr: 'qty', $as: 'most' },
+      ],
+    }
+    expectTypeOf(ok).toExtend<AggregateControls<Sale>>()
+  })
+
+  // Why: the runtime refuses a decimal or long operand (exact text is never a double operand);
+  // the types must refuse it at compile time instead of letting it fail with a 400.
+  it('refuses a decimal or a long measure as an operand', () => {
+    const decimal: AggregateControls<Sale> = {
+      $groupBy: ['region'],
+      // @ts-expect-error — `total` is a decimal (a string), not an arithmetic operand
+      $select: [{ $fn: 'sum', $expr: { $op: '*', $args: ['total', 'qty'] }, $as: 'x' }],
+    }
+    const long: AggregateControls<Sale> = {
+      $groupBy: ['region'],
+      // @ts-expect-error — `views` is a long (a string), not an arithmetic operand
+      $select: [{ $fn: 'avg', $expr: 'views', $as: 'x' }],
+    }
+    expectTypeOf(decimal).toExtend<object>()
+    expectTypeOf(long).toExtend<object>()
+  })
+
+  // Why: the operand set is the measures `M` narrowed to numbers, not every number field.
+  it('stays within the measures given as M', () => {
+    const notMeasure: AggregateControls<Sale, 'region', 'total' | 'qty'> = {
+      $groupBy: ['region'],
+      // @ts-expect-error — `price` is a number but not one of the measures
+      $select: [{ $fn: 'sum', $expr: 'price', $as: 'x' }],
+    }
+    expectTypeOf(notMeasure).toExtend<object>()
+  })
+
+  // Why: the inner level of a two-level aggregate and a generic aggregate() signature use the same rule.
+  it('applies inside $from and through an aggregate() signature', () => {
+    const stage: AggregateStage<Sale> = {
+      $groupBy: ['region'],
+      // @ts-expect-error — `total` is not an arithmetic operand inside $from either
+      $select: [{ $fn: 'sum', $expr: 'total', $as: 'x' }],
+    }
+    expectTypeOf(stage).toExtend<object>()
+    // @ts-expect-error — `views` is a long
+    aggregateSales({ controls: { $groupBy: ['region'], $select: [{ $fn: 'sum', $expr: { $op: '+', $args: ['views', 1] }, $as: 'x' }] } })
+    const rows = aggregateSales({ controls: { $groupBy: ['region'], $select: [{ $fn: 'sum', $expr: { $op: '*', $args: ['price', 'qty'] }, $as: 'rev' }] } })
+    expectTypeOf(rows[0].rev).toEqualTypeOf<number | null>()
+  })
+
+  // Why: a plain `sum` of a decimal / long is exact and allowed; only arithmetic is refused.
+  it('keeps plain aggregates over decimal and long measures', () => {
+    const ok: AggregateControls<Sale> = {
+      $groupBy: ['region'],
+      $select: [{ $fn: 'sum', $field: 'total' }, { $fn: 'avg', $field: 'views' }, { $fn: 'max', $field: 'refund' }],
+    }
+    expectTypeOf(ok).toExtend<AggregateControls<Sale>>()
+  })
+
+  // Why: untyped controls cannot tell the kinds apart, so they stay open (the runtime decides);
+  // a timestamp is a plain number to the types, so its runtime refusal stays a documented limitation.
+  it('stays open for untyped controls and for timestamps', () => {
+    const loose: AggregateControls = { $groupBy: ['g'], $select: [{ $fn: 'sum', $expr: 'anything', $as: 'x' }] }
+    const anyTable: AggregateStage<any> = { $groupBy: ['g'], $select: [{ $fn: 'sum', $expr: 'anything', $as: 'x' }] }
+    const stamp: AggregateControls<Sale> = { $groupBy: ['region'], $select: [{ $fn: 'max', $expr: 'soldAt', $as: 'x' }] }
+    expectTypeOf(loose).toExtend<AggregateControls>()
+    expectTypeOf(anyTable).toExtend<AggregateStage<any>>()
+    expectTypeOf(stamp).toExtend<AggregateControls<Sale>>()
+  })
+
+  // Why: a typed table with no number field (a uuid id, decimal / long amounts) has no operand
+  // to offer; only an untyped table falls back to any name.
+  it('allows only number literals for a typed table with no number field', () => {
+    const decimal: AggregateControls<Ledger> = {
+      $groupBy: ['id'],
+      // @ts-expect-error — `amount` is a decimal, and the table has no number operand
+      $select: [{ $fn: 'sum', $expr: 'amount', $as: 'x' }],
+    }
+    const inner: AggregateStage<Ledger> = {
+      $groupBy: ['id'],
+      // @ts-expect-error — `fee` is a long, inside $from as well
+      $select: [{ $fn: 'sum', $expr: { $op: '*', $args: ['fee', 2] }, $as: 'x' }],
+    }
+    const literal: AggregateControls<Ledger> = {
+      $groupBy: ['id'],
+      $select: [{ $fn: 'sum', $expr: { $op: '*', $args: [2, 3] }, $as: 'x' }, { $fn: 'sum', $field: 'amount' }],
+    }
+    expectTypeOf(decimal).toExtend<object>()
+    expectTypeOf(inner).toExtend<object>()
+    expectTypeOf(literal).toExtend<AggregateControls<Ledger>>()
+  })
+})
+
+describe('two-level: an inner sum / avg of a decimal or long is no number', () => {
+  // Why: summing or averaging an exact sum again, or doing arithmetic on it, would run
+  // through doubles; the runtime refuses it too (`AGG_NESTED_NOT_NUMERIC`).
+  it('refuses an outer sum / avg / expression over it', () => {
+    nestedSales({
+      controls: {
+        $from: { $groupBy: ['region'], $select: [{ $fn: 'sum', $field: 'total', $as: 'revenue' }] },
+        // @ts-expect-error — `revenue` is a sum of a decimal: a string column
+        $select: [{ $fn: 'sum', $field: 'revenue', $as: 'x' }],
+      },
+    })
+    nestedSales({
+      controls: {
+        $from: { $groupBy: ['region'], $select: [{ $fn: 'avg', $field: 'views', $as: 'avgViews' }] },
+        // @ts-expect-error — `avgViews` is an avg of a long: a string column
+        $select: [{ $fn: 'avg', $field: 'avgViews', $as: 'x' }],
+      },
+    })
+    nestedSales({
+      controls: {
+        $from: { $groupBy: ['region'], $select: [{ $fn: 'sum', $field: 'views', $as: 'v' }] },
+        // @ts-expect-error — an expression operand must be a numeric column
+        $select: [{ $fn: 'sum', $expr: { $op: '*', $args: ['v', 2] }, $as: 'x' }],
+      },
+    })
+  })
+
+  // Why: only arithmetic over the exact column is refused; a sum of a number field stays numeric,
+  // and max / countDistinct read any column (typed as the inner column).
+  it('accepts a sum of a number column and non-arithmetic reads of the exact one', () => {
+    const rows = nestedSales({
+      controls: {
+        $from: {
+          $groupBy: ['region'],
+          $select: [
+            { $fn: 'sum', $field: 'total', $as: 'revenue' },
+            { $fn: 'avg', $field: 'views', $as: 'avgViews' },
+            { $fn: 'sum', $field: 'qty', $as: 'units' },
+          ],
+        },
+        $select: [
+          { $fn: 'sum', $field: 'units', $as: 'u' },
+          { $fn: 'max', $field: 'revenue', $as: 'top' },
+          { $fn: 'countDistinct', $field: 'avgViews', $as: 'd' },
+        ],
+      },
+    })
+    expectTypeOf(rows[0].u).toEqualTypeOf<number>()
+    expectTypeOf(rows[0].top).toEqualTypeOf<string>()
+    expectTypeOf(rows[0].d).toEqualTypeOf<number>()
   })
 })

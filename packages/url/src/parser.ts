@@ -7,6 +7,7 @@ import type {
   RelationOp,
 } from '@uniqu/core'
 import { isPrimitive, isLogicalKey, isRelationOp } from '@uniqu/core'
+import { numberLiteral } from './numbers'
 
 const opMap: Partial<Record<TokenType, ComparisonOp>> = {
   'op-eq': '$eq',
@@ -244,7 +245,8 @@ export class Parser {
     const tok = this.consume()
     switch (tok.type) {
       case 'number':
-        return Number(tok.value)
+        // A literal a double would round stays its text (`9007199254740993`).
+        return numberLiteral(tok.value)
       case 'boolean':
         return tok.value === 'true'
       case 'null':

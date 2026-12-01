@@ -187,9 +187,8 @@ export interface SelectArithExpr<Alias extends string = string> {
 }
 
 /**
- * The numeric field names of `T` — the operands a per-row expression may read.
- * Falls back to `string` when `T` is untyped (`Record<string, unknown>`, `any`) or has no
- * numeric field, so an expression over an untyped table never collapses to `never`.
+ * The numeric field names of `T`. Falls back to `string` when `T` is untyped
+ * (`Record<string, unknown>`, `any`) or has no numeric field, so it never collapses to `never`.
  */
 export type NumericKeys<T> =
   string extends keyof T
@@ -197,6 +196,11 @@ export type NumericKeys<T> =
     : [NumericNames<T>] extends [never]
       ? string
       : NumericNames<T>
+/**
+ * The names a typed row-level expression may read: the number fields of `T`, none for a typed
+ * table without one (number literals only), any name when `T` is untyped.
+ */
+type ExprOperandKeys<T> = string extends keyof T ? string : NumericNames<T>
 type NumericNames<T> = {
   [K in keyof T & string]-?: [NonNullable<T[K]>] extends [number] ? K : never
 }[keyof T & string]
@@ -237,15 +241,26 @@ export interface BucketExpr<Field extends string = string, Alias extends string 
 /**
  * An aggregate allowed in a typed `AggregateControls.$select`: `count` over a measure or `'*'`,
  * `countDistinct` over one or several dimensions or measures, the rest over a measure.
- * `W` types the `$where` condition of an aggregate.
+ * `W` types the `$where` condition of an aggregate. `N` names the operands of a row-level
+ * expression (`sum(price*qty)`): the typed controls pass the measures that hold numbers, so a
+ * measure held as a string (a decimal, a long) is no operand.
  */
-export type AggregateSelectExpr<D extends string = string, M extends string = string, W = FilterExpr> =
+export type AggregateSelectExpr<D extends string = string, M extends string = string, W = FilterExpr, N extends string = M> =
   | AggregateExpr<'count', M | '*', string, W>
   | AggregateExpr<'countDistinct', D | M, string, W>
   | AggregateExpr<'sum' | 'avg' | 'min' | 'max', M, string, W>
   | AggregateExpr<'first' | 'last', D | M, string, W>
-  | AggregateOfExpr<'sum' | 'avg' | 'min' | 'max', M, string, W>
+  | AggregateOfExpr<'sum' | 'avg' | 'min' | 'max', N, string, W>
   | SelectArithExpr
+
+/**
+ * A `$select` entry of {@link AggregateControls} and {@link AggregateStage}: expression operands
+ * are the measures among {@link ExprOperandKeys}.
+ */
+type TypedAggregateSelect<T, D extends string, M extends string> =
+  | D
+  | AggregateSelectExpr<D, M, FilterExpr<T>, Extract<M, ExprOperandKeys<T>>>
+  | BucketExpr<D>
 
 /**
  * A computed `$select` entry: a row-reducing aggregate, a per-row calendar bucket,
@@ -261,7 +276,7 @@ export type ComputedExpr = AggregateExpr | BucketExpr | AggregateOfExpr | Select
  * - Object form: inclusion/exclusion map (0 or 1 per field). No computed columns in this form.
  */
 export type SelectExpr<T = Record<string, unknown>> =
-  | ((keyof T & string) | AggregateExpr | BucketExpr<keyof T & string> | AggregateOfExpr<'sum' | 'avg' | 'min' | 'max', NumericKeys<T>> | SelectArithExpr)[]
+  | ((keyof T & string) | AggregateExpr | BucketExpr<keyof T & string> | AggregateOfExpr<'sum' | 'avg' | 'min' | 'max', ExprOperandKeys<T>> | SelectArithExpr)[]
   | Partial<Record<keyof T & string, 0 | 1>>
 
 /**
@@ -370,7 +385,7 @@ export interface AggregateControls<
   M extends keyof T & string = keyof T & string,
 > {
   $groupBy: (D | (string & {}))[]
-  $select?: (D | AggregateSelectExpr<D, M, FilterExpr<T>> | BucketExpr<D>)[]
+  $select?: TypedAggregateSelect<T, D, M>[]
   $having?: FilterExpr
   $sort?: Record<string, 1 | -1>
   /** Row order inside each group for `first()` / `last()`; required with them, rejected without. */
@@ -469,7 +484,7 @@ type ExprAliasMembers<Select extends readonly unknown[]> =
  * Infer the result row type from an aggregate query's $select.
  * Dimension fields preserve their original type from T.
  * Aggregate expressions: min/max/first/last preserve original type; sum/avg over a field that is
- * not a number (a decimal held as a string) keep the field's type too; others → number.
+ * not a number (a decimal or a long, held as a string) keep the field's type too; others → number.
  * Expression aggregates and group-level expressions: `number | null`.
  * Calendar buckets: {@link CalendarBucketLabel}, `| null` when the source is optional or nullable.
  */
@@ -508,7 +523,7 @@ export interface AggregateStage<
   M extends keyof T & string = keyof T & string,
 > {
   $groupBy: (D | (string & {}))[]
-  $select?: (D | AggregateSelectExpr<D, M, FilterExpr<T>> | BucketExpr<D>)[]
+  $select?: TypedAggregateSelect<T, D, M>[]
   /** Filter on the inner groups: inner aliases and `$groupBy` keys. */
   $having?: FilterExpr
   /** Row order inside each inner group for `first()` / `last()`. */
