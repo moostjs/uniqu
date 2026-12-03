@@ -108,7 +108,7 @@ means `a = 1` AND the `$and` branch AND the `$or` branch.
 | `$groupBy` | `string[]` | Fields — or [calendar bucket](#calendar-buckets-bucketexpr) aliases — to group by for aggregate queries |
 | `$having` | `FilterExpr` | Post-aggregation filter on aliases and dimension fields |
 | `$with` | `(WithRelation \| string)[]` | Relations to populate alongside the primary query |
-| `$<custom>` | `unknown` | Arbitrary pass-through keywords |
+| `$<custom>` | `unknown` | Arbitrary pass-through keywords, in untyped controls only (see [Type-Safe Controls](#type-safe-controls)) |
 
 ### Relation Loading (`$with`)
 
@@ -148,7 +148,7 @@ const query: Uniquery = {
 type WithRelation = Uniquery & { name: string }
 ```
 
-The `Uniquery` type itself has an optional `name` — when present it is a nested relation, when absent it is the root query. This means every `$with` object entry is a self-contained query with its own `filter`, `controls` (including `$sort`, `$skip`, `$limit`, `$select`, nested `$with`, and pass-through keywords), and optional `insights`. The structure is recursive to any depth.
+The `Uniquery` type itself has an optional `name` — when present it is a nested relation, when absent it is the root query. This means every `$with` object entry is a self-contained query with its own `filter`, `controls` (including `$sort`, `$skip`, `$limit`, `$select`, nested `$with`, and, for an untyped target, pass-through keywords), and optional `insights`. The structure is recursive to any depth.
 
 When a `Nav` generic is provided, string entries and `name` fields are constrained to `keyof Nav & string`, and each object entry's `filter` and `controls` are typed by the relation's target (its `__ownProps` and `__navProps`, through optional / nullable nav props and to-many arrays, at every `$with` level). Without a generic, any string is accepted.
 
@@ -219,6 +219,8 @@ interface AggregateExpr {
 
 Known functions are `sum`, `count`, `countDistinct`, `avg`, `min`, `max`, `first`, `last` (`AggregateFn`), but `$fn` accepts any string for extensibility — consumers validate and execute supported functions. `AGGREGATE_FNS` lists the known names at runtime and `isAggregateFn(name)` checks one.
 
+In typed controls `sum` / `avg` take only a measure that holds numbers: a `number` field or a string type marked `ExactNumeric` (an exact decimal or a 64-bit `long` kept as text, `type decimal = string & ExactNumeric`); a plain `string`, a `boolean` or a `Date` field is a compile error. The marker is type-only, so a plain string value still fits a marked field. `count` / `min` / `max` take any measure, and untyped controls take any field.
+
 `countDistinct` counts the distinct non-null values of `$field`; the result is a number. In `AggregateControls` it may target a dimension or a measure field (other aggregates take measures only). Only `count` accepts `'*'` (`STAR_AGGREGATE_FNS`): `countDistinct(*)` is not valid.
 
 **`countDistinct` over several fields.** `$field` may be a list of fields for `countDistinct` only (every other function takes one field). It counts distinct combinations, and a row where any listed field is NULL is not counted, as SQL's `COUNT(DISTINCT a, b)` does. The list must be non-empty, with distinct field names and no `'*'`; a one-field list is the same as the field.
@@ -269,7 +271,7 @@ Two `$select` entry kinds use it; both require `$as`:
 { $expr: { $op: '/', $args: ['est', 'open'] }, $as: 'avgEst' }                  // SelectArithExpr: group-level
 ```
 
-A row-level expression's names are fields of the row. A group-level expression's names are the aliases of other numeric entries (aggregates, `first` / `last`, other expressions, in any order, without cycles) or plain `$groupBy` fields; it is evaluated after grouping, and an inline aggregate call (`sum(a)/count(*)`) is not part of the grammar. Both entry kinds are valid in grouped queries only, and an expression alias cannot be a `$groupBy` entry. Results are typed `number | null` in `AggregateResult`. `isAggregateOfExpr` and `isSelectArithExpr` tell the kinds apart (`isAggregateExpr` stays strict: it needs a `$field` that is a string or a list of strings). `NumericKeys<T>` lists the number-valued keys of `T`. In a typed `$select` (`SelectExpr<T>`, and the measures of `AggregateControls` / `AggregateStage`), a row-level expression reads only fields that hold numbers: a field held as a string, such as an exact decimal or a 64-bit `long`, is a compile error as an operand (arithmetic runs in doubles), while a plain `sum` / `avg` / `min` / `max` over it stays allowed. A timestamp is a plain `number` to the types, so a consumer that refuses timestamp operands does so at run time only. A typed table with no number field has no operand to offer (number literals only); an untyped table accepts any name.
+A row-level expression's names are fields of the row. A group-level expression's names are the aliases of other numeric entries (aggregates, `first` / `last`, other expressions, in any order, without cycles) or plain `$groupBy` fields; it is evaluated after grouping, and an inline aggregate call (`sum(a)/count(*)`) is not part of the grammar. Both entry kinds are valid in grouped queries only, and an expression alias cannot be a `$groupBy` entry. Results are typed `number | null` in `AggregateResult`. `isAggregateOfExpr` and `isSelectArithExpr` tell the kinds apart (`isAggregateExpr` stays strict: it needs a `$field` that is a string or a list of strings). `NumericKeys<T>` lists the number-valued keys of `T`. In a typed `$select` (`SelectExpr<T>`, and the measures of `AggregateControls` / `AggregateStage`), a row-level expression reads only fields that hold numbers: a field held as a string, such as an exact decimal or a 64-bit `long`, is a compile error as an operand (arithmetic runs in doubles); a plain aggregate over it follows the field rules above. A timestamp is a plain `number` to the types, so a consumer that refuses timestamp operands does so at run time only. A typed table with no number field has no operand to offer (number literals only); an untyped table accepts any name.
 
 One grammar serves JSON users and the URL:
 
@@ -421,11 +423,11 @@ A field list records each field under `countDistinct` (and an alias reference to
 
 #### Typed aggregate signatures
 
-`AggregateControls<T>` admits any string as a `$groupBy` entry or `$sort` key, because a type cannot relate them to a sibling `$select` alias. A signature that infers the query restores the check. `ValidGroupBy<T, Q>` maps a `$groupBy` entry that is neither a field of `T` nor a bucket alias to `never`. `ValidAggSort<T, Q>` does the same for a `$sort` key that is neither a `$groupBy` key nor a `$select` field or alias, so the error points at the misspelled key. `AggregateResult<T, Select>` types the rows:
+`AggregateControls<T>` admits any string as a `$groupBy` entry or `$sort` key, because a type cannot relate them to a sibling `$select` alias. A signature that infers the query restores the check. `ValidGroupBy<T, Q>` maps a `$groupBy` entry that is neither a field of `T` nor a bucket alias to `never`. `ValidAggSort<T, Q>` does the same for a `$sort` key that is neither a `$groupBy` key nor a `$select` field or alias, so the error points at the misspelled key. `ValidControls` rejects a misspelled control keyword (see [Type-Safe Controls](#type-safe-controls)). `AggregateResult<T, Select>` types the rows:
 
 ```ts
 declare function aggregate<const Q extends AggregateQuery<Ticket>>(
-  q: Q & ValidGroupBy<Ticket, Q> & ValidAggSort<Ticket, Q>,
+  q: Q & ValidGroupBy<Ticket, Q> & ValidAggSort<Ticket, Q> & ValidControls<AggregateControls<Ticket>, Q>,
 ): AggregateResult<Ticket, NonNullable<Q['controls']['$select']>>[]
 
 aggregate({
@@ -499,7 +501,7 @@ Types: `NestedAggregateQuery<T, D, M>` / `NestedAggregateControls<T, D, M>` (`$f
 
 ```ts
 declare function aggregate<const Q extends NestedAggregateQuery<Ticket>>(
-  q: Q & ValidNested<Ticket, Q>,
+  q: Q & ValidNested<Ticket, Q> & ValidControls<NestedAggregateControls<Ticket>, Q>,
 ): NestedAggregateResult<Ticket, Q>[]
 ```
 
@@ -555,9 +557,22 @@ const query: Uniquery<User> = {
     $select: ['name', 'email'],     // ✅ autocomplete, catches typos
     $sort: { name: 1 },             // ✅ only known fields
     // $select: ['foo'],            // type error: 'foo' is not keyof User
+    // $sortt: { name: 1 },         // type error: '$sortt' is not a control
   },
 }
 ```
+
+Typed controls (`UniqueryControls<T>`, `AggregateControls<T>`, `NestedAggregateControls<T>` for a typed `T`) are closed to the known keywords, so a misspelled one fails to compile. Untyped controls (no `T`, a `Record<string, unknown>`, a `T` without keys, or `any`) pass any other `$`-keyword through, as the URL parser produces them. A consumer with keywords of its own declares them in its controls type: `UniqueryControls<User> & { $search?: string }`.
+
+A type argument inferred from a literal is not checked for unknown keys. A lone misspelled keyword (`{ $sortt: … }`) still fails in a generic signature, in a typed `$with` entry too, because it shares no key with the typed controls; next to a known one (`{ $limit: 10, $sortt: … }`) it satisfies the closed constraint. `ValidControls<C, Q>` maps each control of `Q` that the controls type `C` does not declare to `never`; intersect it with the inferred query (`C` may be a union: `AggregateControls<T> | NestedAggregateControls<T>`). It checks the top-level controls only, not those of a `$with` entry, and passes controls whose keys are not literal (a `Record<string, unknown>`):
+
+```ts
+declare function find<const Q extends Uniquery<User>>(q: Q & ValidControls<UniqueryControls<User>, Q>): User[]
+
+find({ controls: { $limit: 10, $sortt: { name: 1 } } }) // type error at '$sortt': not assignable to 'never'
+```
+
+The three controls types are type aliases, not interfaces. An `interface X<T> extends UniqueryControls<T>` with a generic `T` fails to compile (TS2312); with a concrete `T` (`interface SearchControls extends UniqueryControls<User> { $search?: string }`) it is fine. Generic code that reads a pass-through keyword on a `Uniquery<T>` casts the controls to untyped ones: `(q.controls as UniqueryControls | undefined)?.$search`.
 
 ## Tree Walker
 
@@ -718,21 +733,23 @@ const insights = getInsights(query)
 | `AggregateOfExpr` | `{ $fn: 'sum' \| 'avg' \| 'min' \| 'max', $expr, $as }`: aggregate over a per-row expression |
 | `SelectArithExpr` | `{ $expr, $as }`: group-level arithmetic over aliases / `$groupBy` fields |
 | `NumericKeys<T>` | Keys of `T` whose value is a number (optionally null / undefined) |
+| `ExactNumeric` | Type-only marker of a string that holds an exact number (`type decimal = string & ExactNumeric`): typed `sum` / `avg` accept it like a number |
 | `AggregateExpr<Fn, Field, Alias, Where>` | `{ $fn, $field, $as?, $where? }` — aggregate function call in `$select`; `$field` is a field, `'*'`, or (for `countDistinct`) a list of fields. Generic params preserve literal types for result inference |
 | `SelectExpr<T>` | `((keyof T & string) \| AggregateExpr)[] \| Record<keyof T & string, 0 \| 1>` |
-| `UniqueryControls<T>` | Pagination, sorting, projection, grouping, `$having` — `$select`/`$sort`/`$nulls`/`$groupBy` constrained to `keyof T` when typed |
+| `UniqueryControls<T>` | Pagination, sorting, projection, grouping, `$having` — when typed, `$select`/`$sort`/`$nulls`/`$groupBy` constrained to `keyof T` and closed to the known keywords; when untyped, any `$`-keyword passes through |
 | `NullsPlacement` | `'first' \| 'last'` — a `$nulls` entry |
 | `Uniquery<T>` | `{ name?, filter, controls, insights? }` — root query (no name) or nested relation (with name) |
 | `TypedWithRelation<Nav>` | Typed `$with` entry — `keyof Nav & string` or object with filter/controls typed by the target (optional / nullable nav props unwrapped) |
 | `WithRelation` | Untyped `$with` relation with `{ name: string, filter?, controls?, insights? }` |
-| `AggregateSelectExpr<D, M, W, N>` | Aggregate allowed in a typed `$select` — `count` over a measure or `'*'`, `countDistinct` over dimensions or measures (one or a list), the rest over a measure; `W` types `$where`; `N` (default `M`) names the operands of a row-level expression |
-| `AggregateControls<T, D, M>` | Typed aggregate controls — `$groupBy` required, `$with` and `$from` forbidden, `$select` constrained to dimensions, `AggregateSelectExpr<D, M, FilterExpr<T>, N>` with the number measures as `N` (none for a typed table without a number field) and buckets |
+| `AggregateSelectExpr<D, M, W, N, S>` | Aggregate allowed in a typed `$select` — `count` over a measure or `'*'`, `countDistinct` over dimensions or measures (one or a list), the rest over a measure; `W` types `$where`; `N` (default `M`) names the operands of a row-level expression; `S` (default `M`) the fields of `sum` / `avg` |
+| `AggregateControls<T, D, M>` | Typed aggregate controls — `$groupBy` required, `$with` and `$from` forbidden, closed to the known keywords when typed, `$select` constrained to dimensions, `AggregateSelectExpr<D, M, FilterExpr<T>, N, S>` with the number measures as `N` (none for a typed table without a number field), the number and `ExactNumeric` measures as `S`, and buckets |
 | `AggregateStage<T, D, M>` | The inner level of a two-level aggregate (`$from`): `$groupBy`, `$select`, `$having`, `$rowOrder`, `$nulls` |
 | `NestedAggregateControls<T, D, M>` / `NestedAggregateQuery<T, D, M>` | Two-level aggregate: `$from` plus the outer controls over inner columns |
 | `StageRow<T, Stage>` / `NestedAggregateResult<T, Q>` | Inner row type / outer result row type of a two-level aggregate |
 | `ValidGroupBy<T, Q>` | Signature check for single-level aggregates: each `$groupBy` entry is a field of `T` or a bucket alias |
 | `ValidAggSort<T, Q>` | Signature check for single-level aggregates: each `$sort` key is a `$groupBy` key or a `$select` field or alias |
 | `ValidNested<T, Q>` | Signature check for two-level aggregates: inner `$groupBy`, outer names against inner columns, numeric operands |
+| `ValidControls<C, Q>` | Signature check for generic signatures: each control of `Q` is a keyword of the controls type `C` |
 | `AggregateQuery<T, D, M>` | Typed aggregate query — `{ filter?, controls, insights? }` with dimension/measure constraints |
 | `AggregateResult<T, Select>` | Infer result row type from `$select` — dimensions preserve original types, aggregates → `number` (min/max/first/last preserve the field type, and so do sum/avg over a field that is not a number, such as a decimal or `long` string), expressions → `number \| null` |
 | `ResolveAlias<A>` | Resolve the output alias of an `AggregateExpr` — uses `$as` if provided, otherwise `{fn}_{field}` (a field list joined with `_`) |

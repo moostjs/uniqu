@@ -205,6 +205,32 @@ type NumericNames<T> = {
   [K in keyof T & string]-?: [NonNullable<T[K]>] extends [number] ? K : never
 }[keyof T & string]
 
+/**
+ * Marks a string type that holds an exact number, such as a decimal or a 64-bit integer kept as
+ * its text: `type decimal = string & ExactNumeric`. A plain string stays assignable to the marked
+ * type, and nothing is present at run time. Typed aggregate controls accept `sum` / `avg` over a
+ * field of a marked type, as over a number field; a plain `string` field is refused.
+ */
+export interface ExactNumeric {
+  /** Type-only marker, never set. */
+  readonly __exactNumeric?: true
+}
+
+/**
+ * The fields a typed flat or inner `sum` / `avg` takes: {@link NumericColumns} and
+ * {@link ExactNumeric} strings. The marker is tested behind a `string` gate on purpose: a plain
+ * `string` is assignable to `string & ExactNumeric`, and `{}` / `object` to the bare marker.
+ */
+type SummableNames<T> =
+  | NumericColumns<T>
+  | {
+      [K in keyof T & string]-?: [NonNullable<T[K]>] extends [string]
+        ? [NonNullable<T[K]>] extends [ExactNumeric]
+          ? K
+          : never
+        : never
+    }[keyof T & string]
+
 /** Calendar units a bucket truncates to. `'hour'` is the local wall-clock hour. */
 export type BucketUnit = 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year'
 
@@ -243,23 +269,32 @@ export interface BucketExpr<Field extends string = string, Alias extends string 
  * `countDistinct` over one or several dimensions or measures, the rest over a measure.
  * `W` types the `$where` condition of an aggregate. `N` names the operands of a row-level
  * expression (`sum(price*qty)`): the typed controls pass the measures that hold numbers, so a
- * measure held as a string (a decimal, a long) is no operand.
+ * measure held as a string (a decimal, a long) is no operand. `S` names the fields of `sum` /
+ * `avg`: the typed controls pass the measures that hold numbers or {@link ExactNumeric} strings.
  */
-export type AggregateSelectExpr<D extends string = string, M extends string = string, W = FilterExpr, N extends string = M> =
+export type AggregateSelectExpr<
+  D extends string = string,
+  M extends string = string,
+  W = FilterExpr,
+  N extends string = M,
+  S extends string = M,
+> =
   | AggregateExpr<'count', M | '*', string, W>
   | AggregateExpr<'countDistinct', D | M, string, W>
-  | AggregateExpr<'sum' | 'avg' | 'min' | 'max', M, string, W>
+  | AggregateExpr<'sum' | 'avg', S, string, W>
+  | AggregateExpr<'min' | 'max', M, string, W>
   | AggregateExpr<'first' | 'last', D | M, string, W>
   | AggregateOfExpr<'sum' | 'avg' | 'min' | 'max', N, string, W>
   | SelectArithExpr
 
 /**
  * A `$select` entry of {@link AggregateControls} and {@link AggregateStage}: expression operands
- * are the measures among {@link ExprOperandKeys}.
+ * are the measures among {@link ExprOperandKeys}, `sum` / `avg` fields the measures among
+ * {@link SummableNames}.
  */
 type TypedAggregateSelect<T, D extends string, M extends string> =
   | D
-  | AggregateSelectExpr<D, M, FilterExpr<T>, Extract<M, ExprOperandKeys<T>>>
+  | AggregateSelectExpr<D, M, FilterExpr<T>, Extract<M, ExprOperandKeys<T>>, Extract<M, SummableNames<T>>>
   | BucketExpr<D>
 
 /**
@@ -285,11 +320,29 @@ export type SelectExpr<T = Record<string, unknown>> =
  */
 export type NullsPlacement = 'first' | 'last'
 
-/** Query controls (pagination, projection, sorting, grouping). Generic `T` constrains field names. */
-export interface UniqueryControls<
+/**
+ * Any `$`-keyword, for untyped controls only (`T` with a string index, without keys, or `any`).
+ * The typed branch is `unknown`, so typed controls are exactly the known keywords: with every
+ * keyword optional, a lone misspelled one shares no key with them and fails to compile even where
+ * no excess-property check runs (an inferred type argument, a typed `$with` entry in one).
+ */
+type PassThrough<T> = string extends keyof T
+  ? { [key: `$${string}`]: unknown }
+  : [keyof T] extends [never]
+    ? { [key: `$${string}`]: unknown }
+    : unknown
+
+/**
+ * Query controls (pagination, projection, sorting, grouping). Generic `T` constrains field names.
+ * Typed controls are closed to the keywords below; untyped ones pass any other `$`-keyword through.
+ */
+export type UniqueryControls<
   T = Record<string, unknown>,
   Nav extends Record<string, unknown> = Record<string, unknown>,
-> {
+> = TypedUniqueryControls<T, Nav> & PassThrough<T>
+
+/** The known keywords of {@link UniqueryControls}; a typed `T` gets exactly these. */
+type TypedUniqueryControls<T, Nav extends Record<string, unknown>> = {
   $sort?: Partial<Record<keyof T & string, 1 | -1>>
   /**
    * Opt-in NULL placement per ordered field, for keys of `$sort` and `$rowOrder`. A field
@@ -309,8 +362,6 @@ export interface UniqueryControls<
   $having?: FilterExpr
   /** Relations to populate alongside the query. */
   $with?: TypedWithRelation<Nav>[]
-  /** Pass-through for unknown $-prefixed keywords. */
-  [key: `$${string}`]: unknown
 }
 
 /**
@@ -378,12 +429,16 @@ export type UniqueryInsights = Map<string, Set<InsightOp>>
  * `$groupBy` entries are dimension fields or calendar-bucket aliases declared in `$select`.
  * The constraint admits any string because TypeScript cannot relate a sibling `$as`
  * literal; use {@link ValidGroupBy} in a signature to restore the narrowing.
+ * Typed controls are closed to the keywords below; untyped ones pass any other `$`-keyword through.
  */
-export interface AggregateControls<
+export type AggregateControls<
   T = Record<string, unknown>,
   D extends keyof T & string = keyof T & string,
   M extends keyof T & string = keyof T & string,
-> {
+> = TypedAggregateControls<T, D, M> & PassThrough<T>
+
+/** The known keywords of {@link AggregateControls}; a typed `T` gets exactly these. */
+type TypedAggregateControls<T, D extends keyof T & string, M extends keyof T & string> = {
   $groupBy: (D | (string & {}))[]
   $select?: TypedAggregateSelect<T, D, M>[]
   $having?: FilterExpr
@@ -397,7 +452,6 @@ export interface AggregateControls<
   $count?: boolean
   /** A query with an inner level is a {@link NestedAggregateQuery}. */
   $from?: never
-  [key: `$${string}`]: unknown
 }
 
 /** Aggregate query — no name (can't nest), no Nav (no $with). */
@@ -470,6 +524,27 @@ export type ValidAggSort<T, Q> = Q extends { controls: infer C extends { $sort: 
       ? unknown
       : { controls: { $sort: { [K in keyof C['$sort']]: K extends keyof StageRow<T, C> ? C['$sort'][K] : never } } }
   : unknown
+
+/**
+ * Validation type for generic signatures: maps each control of `Q` that the controls type `C`
+ * does not declare to `never`, so a misspelled keyword fails to compile at that key. Typed
+ * controls are closed, but a type argument inferred from a literal is not checked for unknown
+ * keys (`{ $limit: 10, $sortt: … }` satisfies a closed constraint). `C` is the signature's
+ * controls type (a union counts every member's keys); untyped controls accept any `$`-keyword.
+ * Checks the top-level controls only; `unknown` when their keys are not literal (a
+ * `Record<string, unknown>` variable).
+ *
+ * ```ts
+ * find<const Q extends Uniquery<T>>(q: Q & ValidControls<UniqueryControls<T>, Q>): ...
+ * ```
+ */
+export type ValidControls<C, Q> = Q extends { controls: infer X extends object }
+  ? string extends keyof X
+    ? unknown
+    : { controls: { [K in keyof X]: K extends KeysOfUnion<C> ? X[K] : never } }
+  : unknown
+
+type KeysOfUnion<C> = C extends unknown ? keyof C : never
 
 /**
  * The `number | null` members of the expression entries in a `$select` (row-level aggregates over an
@@ -549,12 +624,16 @@ export interface AggregateStage<
  *
  * Names are typed `string` here (TypeScript cannot relate them to the sibling `$from`); use
  * {@link ValidNested} in a signature to check them against the inner columns.
+ * Typed controls are closed to the keywords below; untyped ones pass any other `$`-keyword through.
  */
-export interface NestedAggregateControls<
+export type NestedAggregateControls<
   T = Record<string, unknown>,
   D extends keyof T & string = keyof T & string,
   M extends keyof T & string = keyof T & string,
-> {
+> = TypedNestedAggregateControls<T, D, M> & PassThrough<T>
+
+/** The known keywords of {@link NestedAggregateControls}; a typed `T` gets exactly these. */
+type TypedNestedAggregateControls<T, D extends keyof T & string, M extends keyof T & string> = {
   $from: AggregateStage<T, D, M>
   $groupBy?: string[]
   $select?: (string | AggregateSelectExpr | BucketExpr)[]
@@ -566,7 +645,6 @@ export interface NestedAggregateControls<
   $limit?: number
   $count?: boolean
   $with?: never
-  [key: `$${string}`]: unknown
 }
 
 /** Two-level aggregate query: `filter` narrows the table rows the inner level (`$from`) groups. */
@@ -603,7 +681,12 @@ export type NestedAggregateResult<T, Q> = Q extends { controls: infer C extends 
   ? AggregateResult<StageRow<T, C['$from']>, SelectOf<C>>
   : never
 
-/** Fields / inner columns whose values are numbers (or untyped): valid `sum` / `avg` / arithmetic operands. */
+/**
+ * Fields / inner columns whose values are numbers (or untyped): `sum` / `avg` over them is a
+ * `number`, and they are the outer-level `sum` / `avg` / arithmetic operands of a two-level
+ * aggregate (an exact inner column is not aggregated again). Flat and inner `sum` / `avg` take
+ * {@link SummableNames}.
+ */
 type NumericColumns<Row> = {
   [K in keyof Row & string]-?: unknown extends Row[K] ? K : [NonNullable<Row[K]>] extends [number] ? K : never
 }[keyof Row & string]

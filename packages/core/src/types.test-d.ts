@@ -25,6 +25,8 @@ import type {
   NestedAggregateResult,
   StageRow,
   ValidNested,
+  ValidControls,
+  ExactNumeric,
 } from './types'
 
 interface Ticket {
@@ -36,7 +38,7 @@ interface Ticket {
 }
 
 declare function aggregate<const Q extends AggregateQuery<Ticket>>(
-  q: Q & ValidGroupBy<Ticket, Q> & ValidAggSort<Ticket, Q>,
+  q: Q & ValidGroupBy<Ticket, Q> & ValidAggSort<Ticket, Q> & ValidControls<AggregateControls<Ticket>, Q>,
 ): Q['controls']['$select'] extends readonly (string | object)[]
   ? AggregateResult<Ticket, NonNullable<Q['controls']['$select']>>[]
   : never
@@ -238,9 +240,8 @@ describe('ValidAggSort (aggregate $sort keys)', () => {
 describe('AggregateResult: sum / avg over a decimal (string) field', () => {
   interface Sale {
     region: string
-    /** a decimal, held as a string */
-    total: string
-    discount: string | null
+    total: decimal
+    discount: decimal | null
     qty: number
     weight?: number
     raw: any
@@ -264,10 +265,10 @@ describe('AggregateResult: sum / avg over a decimal (string) field', () => {
   >
 
   it('keeps the field type over a field that is not a number', () => {
-    expectTypeOf<Row['revenue']>().toEqualTypeOf<string>()
-    expectTypeOf<Row['avgTotal']>().toEqualTypeOf<string>()
-    expectTypeOf<Row['sum_total']>().toEqualTypeOf<string>()
-    expectTypeOf<Row['disc']>().toEqualTypeOf<string | null>()
+    expectTypeOf<Row['revenue']>().toEqualTypeOf<decimal>()
+    expectTypeOf<Row['avgTotal']>().toEqualTypeOf<decimal>()
+    expectTypeOf<Row['sum_total']>().toEqualTypeOf<decimal>()
+    expectTypeOf<Row['disc']>().toEqualTypeOf<decimal | null>()
   })
 
   it('stays number over a number field, an untyped field, and for count / countDistinct', () => {
@@ -277,7 +278,7 @@ describe('AggregateResult: sum / avg over a decimal (string) field', () => {
     expectTypeOf<Row['m']>().toEqualTypeOf<number>()
     expectTypeOf<Row['n']>().toEqualTypeOf<number>()
     expectTypeOf<Row['nd']>().toEqualTypeOf<number>()
-    expectTypeOf<Row['top']>().toEqualTypeOf<string>()
+    expectTypeOf<Row['top']>().toEqualTypeOf<decimal>()
   })
 })
 
@@ -321,7 +322,7 @@ describe('control types', () => {
     const dimSum: AggregateControls<Ticket, 'status', 'points'> = {
       $groupBy: ['status'],
       // @ts-expect-error — other aggregates stay limited to measures
-      $select: [{ $fn: 'sum', $field: 'status' }],
+      $select: [{ $fn: 'min', $field: 'status' }],
     }
     expectTypeOf(dimSum).toExtend<object>()
     const bad: AggregateControls<Ticket> = {
@@ -466,8 +467,13 @@ describe('relational predicates', () => {
       // @ts-expect-error — 'nope' is not a Ticket field
       controls: { $with: [{ name: 'ticket', controls: { $sort: { nope: 1 } } }] },
     }
+    const badKeyword: Uniquery<IssueOwn, OptNav> = {
+      // @ts-expect-error — '$limitt' is not a control
+      controls: { $with: [{ name: 'issues', controls: { $limit: 5, $limitt: 5 } }] },
+    }
     expectTypeOf(badSelect).toExtend<object>()
     expectTypeOf(badSort).toExtend<object>()
+    expectTypeOf(badKeyword).toExtend<object>()
   })
 
   it('nested $with controls stay typed two levels deep through optional navs', () => {
@@ -757,7 +763,7 @@ describe('conditional aggregates (FW-43)', () => {
 })
 
 declare function nested<const Q extends NestedAggregateQuery<Ticket>>(
-  q: Q & ValidNested<Ticket, Q>,
+  q: Q & ValidNested<Ticket, Q> & ValidControls<NestedAggregateControls<Ticket>, Q>,
 ): NestedAggregateResult<Ticket, Q>[]
 
 describe('two-level aggregates (FW-42)', () => {
@@ -928,13 +934,20 @@ describe('two-level aggregates (FW-42)', () => {
     })
   })
 
-  it('NestedAggregateControls: $from required, outer $groupBy optional, pass-through controls kept', () => {
+  it('NestedAggregateControls: $from required, outer $groupBy optional, pass-through only untyped', () => {
     const c: NestedAggregateControls<Ticket> = {
       $from: { $groupBy: ['status'], $select: [{ $fn: 'count', $field: '*', $as: 'n' }] },
       $select: [{ $fn: 'avg', $field: 'n', $as: 'a' }],
-      $search: 'text',
     }
     expectTypeOf(c).toExtend<object>()
+    const typedExtra: NestedAggregateControls<Ticket> = {
+      $from: { $groupBy: ['status'] },
+      // @ts-expect-error — typed controls are closed to the known keywords
+      $search: 'text',
+    }
+    const untyped: NestedAggregateControls = { $from: { $groupBy: ['g'] }, $search: 'text' }
+    expectTypeOf(typedExtra).toExtend<object>()
+    expectTypeOf(untyped).toExtend<object>()
     // @ts-expect-error — $from is required
     const noFrom: NestedAggregateControls<Ticket> = { $select: [] }
     expectTypeOf(noFrom).toExtend<object>()
@@ -943,14 +956,13 @@ describe('two-level aggregates (FW-42)', () => {
 
 // ── `long` fields, numeric `$expr` operands, two-level exact sums ──
 
-/** atscript's `long` (a 64-bit integer kept as its digits) is declared `type long = string`. */
-type long = string
+/** A decimal and a 64-bit integer, both kept as their text and marked as exact numbers. */
+type decimal = string & ExactNumeric
+type long = string & ExactNumeric
 
 interface Sale {
   region: string
-  /** a decimal, held as a string */
-  total: string
-  /** a long, held as a string */
+  total: decimal
   views: long
   /** a nullable long */
   refund: long | null
@@ -963,19 +975,18 @@ interface Sale {
 /** A table with no number field: a uuid id, a decimal and a long. */
 interface Ledger {
   id: string
-  /** a decimal, held as a string */
-  amount: string
+  amount: decimal
   fee: long
 }
 
 declare function aggregateSales<const Q extends AggregateQuery<Sale>>(
-  q: Q & ValidGroupBy<Sale, Q>,
+  q: Q & ValidGroupBy<Sale, Q> & ValidControls<AggregateControls<Sale>, Q>,
 ): Q['controls']['$select'] extends readonly (string | object)[]
   ? AggregateResult<Sale, NonNullable<Q['controls']['$select']>>[]
   : never
 
 declare function nestedSales<const Q extends NestedAggregateQuery<Sale>>(
-  q: Q & ValidNested<Sale, Q>,
+  q: Q & ValidNested<Sale, Q> & ValidControls<NestedAggregateControls<Sale>, Q>,
 ): NestedAggregateResult<Sale, Q>[]
 
 describe('AggregateResult over a long field', () => {
@@ -996,12 +1007,12 @@ describe('AggregateResult over a long field', () => {
   // Why: a long is exact text on every adapter, so its sum / avg / min / max read back as text,
   // the rule decimals follow; typing them `number` would invite `a + b` concatenation.
   it('sum / avg / min / max / first keep the string type, nullable included', () => {
-    expectTypeOf<Row['s']>().toEqualTypeOf<string>()
-    expectTypeOf<Row['a']>().toEqualTypeOf<string>()
-    expectTypeOf<Row['lo']>().toEqualTypeOf<string>()
-    expectTypeOf<Row['hi']>().toEqualTypeOf<string>()
-    expectTypeOf<Row['r']>().toEqualTypeOf<string | null>()
-    expectTypeOf<Row['f']>().toEqualTypeOf<string | null>()
+    expectTypeOf<Row['s']>().toEqualTypeOf<long>()
+    expectTypeOf<Row['a']>().toEqualTypeOf<long>()
+    expectTypeOf<Row['lo']>().toEqualTypeOf<long>()
+    expectTypeOf<Row['hi']>().toEqualTypeOf<long>()
+    expectTypeOf<Row['r']>().toEqualTypeOf<long | null>()
+    expectTypeOf<Row['f']>().toEqualTypeOf<long | null>()
   })
 
   // Why: counting a long column is still a count.
@@ -1015,7 +1026,7 @@ describe('AggregateResult over a long field', () => {
     const rows = aggregateSales({
       controls: { $groupBy: ['region'], $select: ['region', { $fn: 'sum', $field: 'views' }, { $fn: 'sum', $field: 'qty', $as: 'units' }] },
     })
-    expectTypeOf(rows[0].sum_views).toEqualTypeOf<string>()
+    expectTypeOf(rows[0].sum_views).toEqualTypeOf<long>()
     expectTypeOf(rows[0].units).toEqualTypeOf<number>()
   })
 })
@@ -1165,7 +1176,276 @@ describe('two-level: an inner sum / avg of a decimal or long is no number', () =
       },
     })
     expectTypeOf(rows[0].u).toEqualTypeOf<number>()
-    expectTypeOf(rows[0].top).toEqualTypeOf<string>()
+    expectTypeOf(rows[0].top).toEqualTypeOf<decimal>()
     expectTypeOf(rows[0].d).toEqualTypeOf<number>()
+  })
+})
+
+// ── closed typed controls, `sum` / `avg` field types ──
+
+interface OwnerT {
+  __ownProps: { id: string; name: string }
+  __navProps: {}
+}
+declare function findPlain<const Q extends Uniquery<Ticket>>(q: Q): void
+declare function findWithNav<const Q extends Uniquery<Ticket, { owner?: OwnerT | null }>>(q: Q): void
+
+describe('typed controls are closed to the known keywords', () => {
+  // Why: every keyword a typed query names must still compile after the closing.
+  it('accepts every known keyword', () => {
+    const read: UniqueryControls<Ticket> = {
+      $sort: { points: -1 },
+      $nulls: { closedAt: 'last' },
+      $skip: 10,
+      $limit: 5,
+      $count: true,
+      $select: ['status', 'points'],
+      $groupBy: ['status'],
+      $rowOrder: { openedAt: 1 },
+      $having: { n: { $gt: 1 } },
+      $with: ['anything'],
+    }
+    const agg: AggregateControls<Ticket> = {
+      $groupBy: ['status'],
+      $select: ['status', { $fn: 'count', $field: '*', $as: 'n' }],
+      $having: { n: { $gt: 1 } },
+      $sort: { n: -1 },
+      $rowOrder: { openedAt: 1 },
+      $nulls: { n: 'last' },
+      $skip: 0,
+      $limit: 10,
+      $count: true,
+    }
+    expectTypeOf(read).toExtend<UniqueryControls<Ticket>>()
+    expectTypeOf(agg).toExtend<AggregateControls<Ticket>>()
+  })
+
+  // Why: a misspelled keyword used to pass through the `$`-keyword index signature unnoticed.
+  it('rejects a misspelled keyword, alone or next to known ones', () => {
+    // @ts-expect-error — '$sortt' is not a control
+    const alone: UniqueryControls<Ticket> = { $sortt: { points: 1 } }
+    const mixed: Uniquery<Ticket> = {
+      controls: {
+        $limit: 10,
+        // @ts-expect-error — '$sortt' is not a control
+        $sortt: { points: 1 },
+      },
+    }
+    const agg: AggregateQuery<Ticket> = {
+      controls: {
+        $groupBy: ['status'],
+        // @ts-expect-error — '$limt' is not a control
+        $limt: 10,
+      },
+    }
+    expectTypeOf(alone).toExtend<object>()
+    expectTypeOf(mixed).toExtend<object>()
+    expectTypeOf(agg).toExtend<object>()
+  })
+
+  // Why: an inferred type argument skips the excess-property check, but every known keyword is
+  // optional, so a lone misspelled one shares no key with the typed controls and still fails.
+  it('rejects a lone misspelled keyword in a generic signature, in a typed $with entry too', () => {
+    // @ts-expect-error — '$sortt' is not a control
+    findPlain({ controls: { $sortt: { points: 1 } } })
+    // @ts-expect-error — '$limitt' is not a control
+    findWithNav({ controls: { $with: [{ name: 'owner', controls: { $limitt: 1 } }] } })
+    findPlain({ controls: { $sort: { points: 1 } } })
+    findWithNav({ controls: { $with: [{ name: 'owner', controls: { $limit: 1, $sort: { name: 1 } } }] } })
+  })
+
+  // Why: extension keywords (a consumer's `$search`, a URL's `$page`) stay on the untyped path,
+  // and a typed consumer declares its own in its controls type.
+  it('passes any $-keyword through untyped controls; a consumer declares its own', () => {
+    const read: UniqueryControls = { $search: 'text', $page: 2 }
+    const agg: AggregateControls = { $groupBy: ['g'], $search: 'text' }
+    const anyTable: AggregateControls<any> = { $groupBy: ['g'], $search: 'text' }
+    const noKeys: Uniquery<{}> = { filter: {}, controls: { $threshold: 0.5 } }
+    const own: UniqueryControls<Ticket> & { $search?: string } = { $search: 'text', $limit: 1 }
+    expectTypeOf(read).toExtend<UniqueryControls>()
+    expectTypeOf(agg).toExtend<AggregateControls>()
+    expectTypeOf(anyTable).toExtend<object>()
+    expectTypeOf(noKeys).toExtend<object>()
+    expectTypeOf(own).toExtend<UniqueryControls<Ticket>>()
+  })
+
+  // Why: code that takes untyped controls (a URL builder, an adapter) must accept typed ones,
+  // also over a generic entity type.
+  it('keeps typed controls assignable to untyped ones', () => {
+    expectTypeOf<UniqueryControls<Ticket>>().toExtend<UniqueryControls>()
+    expectTypeOf<Uniquery<Ticket>>().toExtend<Uniquery>()
+    expectTypeOf<AggregateControls<Ticket>>().toExtend<AggregateControls>()
+    expectTypeOf<NestedAggregateControls<Ticket>>().toExtend<NestedAggregateControls>()
+    function generic<E>(q: Uniquery<E>): Uniquery {
+      return q
+    }
+    // Generic code adds a known keyword to controls it got.
+    function limitOne<E>(q: Uniquery<E>): Uniquery<E> {
+      return { ...q, controls: { ...q.controls, $limit: 1 } }
+    }
+    expectTypeOf(generic<Ticket>).toBeFunction()
+    expectTypeOf(limitOne<Ticket>).toBeFunction()
+  })
+})
+
+declare function find<const Q extends Uniquery<Ticket>>(q: Q & ValidControls<UniqueryControls<Ticket>, Q>): void
+
+describe('ValidControls (generic signatures)', () => {
+  // Why: an inferred type argument is not checked for unknown keys, so a closed constraint alone
+  // lets `{ $limit, $sortt }` through; the check maps the unknown key to `never`.
+  it('rejects a misspelled keyword next to known ones, at that key', () => {
+    find({
+      controls: {
+        $limit: 10,
+        // @ts-expect-error — '$sortt' is not a control
+        $sortt: { points: 1 },
+      },
+    })
+    aggregate({
+      controls: {
+        $groupBy: ['status'],
+        $select: ['status'],
+        // @ts-expect-error — '$selct' is not a control
+        $selct: ['points'],
+      },
+    })
+  })
+
+  it('accepts known keywords, and a query without controls', () => {
+    find({ filter: { status: 'open' }, controls: { $sort: { points: -1 }, $limit: 5, $select: ['status'] } })
+    find({ filter: { status: 'open' } })
+    expectTypeOf<ValidControls<UniqueryControls<Ticket>, Uniquery<Ticket>>>().toEqualTypeOf<unknown>()
+  })
+
+  // Why: controls built at run time (a `Record<string, unknown>`) have no literal keys to check;
+  // the check must not map every key to `never`.
+  it('passes controls whose keys are not literal', () => {
+    const built: Record<string, unknown> = {}
+    find({ controls: built })
+    expectTypeOf<ValidControls<UniqueryControls<Ticket>, { controls: Record<string, unknown> }>>().toEqualTypeOf<unknown>()
+  })
+
+  // Why: a signature over several controls types accepts the keys of any member, not only the shared ones.
+  it('counts every member of a union controls type', () => {
+    type C = UniqueryControls<Ticket> | AggregateControls<Ticket>
+    expectTypeOf<ValidControls<C, { controls: { $with: []; $limit: 1 } }>>().toEqualTypeOf<{
+      controls: { $with: []; $limit: 1 }
+    }>()
+    expectTypeOf<ValidControls<C, { controls: { $groupBy: []; $limt: 1 } }>>().toEqualTypeOf<{
+      controls: { $groupBy: []; $limt: never }
+    }>()
+  })
+
+  // Why: a consumer's own keywords are checked against its own controls type; untyped controls stay open.
+  it('follows the controls type given: extension keywords, untyped controls', () => {
+    type Own = UniqueryControls<Ticket> & { $search?: string }
+    expectTypeOf<ValidControls<Own, { controls: { $search: 'x'; $limit: 1 } }>>().toEqualTypeOf<{
+      controls: { $search: 'x'; $limit: 1 }
+    }>()
+    expectTypeOf<ValidControls<Own, { controls: { $serach: 'x' } }>>().toEqualTypeOf<{ controls: { $serach: never } }>()
+    expectTypeOf<ValidControls<UniqueryControls, { controls: { $anything: 1 } }>>().toEqualTypeOf<{
+      controls: { $anything: 1 }
+    }>()
+  })
+})
+
+describe('sum / avg take number, decimal and long fields only', () => {
+  interface Mixed {
+    name: string
+    active: boolean
+    at: Date
+    qty: number
+    price?: number | null
+    total: decimal
+    views: long
+    refund: long | null
+    raw: any
+    meta: unknown
+  }
+
+  // Why: numbers sum as numbers, decimals and longs exactly; an untyped field cannot be told apart.
+  it('accepts number, decimal, long and untyped fields', () => {
+    const ok: AggregateControls<Mixed> = {
+      $groupBy: ['name'],
+      $select: [
+        { $fn: 'sum', $field: 'qty' },
+        { $fn: 'avg', $field: 'price' },
+        { $fn: 'sum', $field: 'total' },
+        { $fn: 'avg', $field: 'views' },
+        { $fn: 'sum', $field: 'refund' },
+        { $fn: 'sum', $field: 'raw' },
+        { $fn: 'avg', $field: 'meta' },
+      ],
+    }
+    expectTypeOf(ok).toExtend<AggregateControls<Mixed>>()
+  })
+
+  // Why: a string, a boolean or a date has no sum; the runtime would fail or answer nonsense.
+  it('rejects a string, a boolean and a date field', () => {
+    const str: AggregateControls<Mixed> = {
+      $groupBy: ['name'],
+      // @ts-expect-error — 'name' is a plain string
+      $select: [{ $fn: 'sum', $field: 'name' }],
+    }
+    const bool: AggregateControls<Mixed> = {
+      $groupBy: ['name'],
+      // @ts-expect-error — 'active' is a boolean
+      $select: [{ $fn: 'avg', $field: 'active' }],
+    }
+    const date: AggregateControls<Mixed> = {
+      $groupBy: ['name'],
+      // @ts-expect-error — 'at' is a date
+      $select: [{ $fn: 'sum', $field: 'at' }],
+    }
+    expectTypeOf(str).toExtend<object>()
+    expectTypeOf(bool).toExtend<object>()
+    expectTypeOf(date).toExtend<object>()
+  })
+
+  // Why: counting, min and max read any field.
+  it('keeps count / min / max open to any field', () => {
+    const ok: AggregateControls<Mixed> = {
+      $groupBy: ['name'],
+      $select: [
+        { $fn: 'count', $field: 'name' },
+        { $fn: 'min', $field: 'name' },
+        { $fn: 'max', $field: 'active' },
+        { $fn: 'min', $field: 'at' },
+        { $fn: 'max', $field: 'total' },
+      ],
+    }
+    expectTypeOf(ok).toExtend<AggregateControls<Mixed>>()
+  })
+
+  // Why: the inner level of a two-level aggregate and a generic aggregate() signature use the same rule;
+  // the measures `M` still bound it.
+  it('applies inside $from, through an aggregate() signature, and within the measures', () => {
+    const stage: AggregateStage<Mixed> = {
+      $groupBy: ['name'],
+      // @ts-expect-error — 'name' is a plain string inside $from as well
+      $select: [{ $fn: 'sum', $field: 'name', $as: 's' }],
+    }
+    // @ts-expect-error — 'region' is a plain string
+    aggregateSales({ controls: { $groupBy: ['region'], $select: [{ $fn: 'sum', $field: 'region' }] } })
+    const measures: AggregateControls<Mixed, 'name', 'total'> = {
+      $groupBy: ['name'],
+      // @ts-expect-error — 'qty' holds numbers but is no measure here
+      $select: [{ $fn: 'sum', $field: 'qty' }],
+    }
+    expectTypeOf(stage).toExtend<object>()
+    expectTypeOf(measures).toExtend<object>()
+  })
+
+  // Why: untyped controls cannot tell field types apart, so they stay open (the runtime decides).
+  it('stays open for untyped controls', () => {
+    const loose: AggregateControls = { $groupBy: ['g'], $select: [{ $fn: 'sum', $field: 'anything' }] }
+    expectTypeOf(loose).toExtend<AggregateControls>()
+  })
+
+  // Why: the marker is type-only, so a plain string value still fits a decimal / long field.
+  it('keeps a plain string assignable to a marked type, and a plain string unmarked', () => {
+    const d: decimal = '12.50'
+    expectTypeOf(d).toExtend<string>()
+    expectTypeOf<string>().not.toExtend<ExactNumeric>()
   })
 })
