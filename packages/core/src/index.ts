@@ -23,6 +23,7 @@ export type {
   AggregateOfExpr,
   NumericKeys,
   ExactNumeric,
+  DecimalText,
   SelectArithExpr,
   SelectExpr,
   WithRelation,

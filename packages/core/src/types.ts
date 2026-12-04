@@ -217,19 +217,26 @@ export interface ExactNumeric {
 }
 
 /**
- * The fields a typed flat or inner `sum` / `avg` takes: {@link NumericColumns} and
- * {@link ExactNumeric} strings. The marker is tested behind a `string` gate on purpose: a plain
- * `string` is assignable to `string & ExactNumeric`, and `{}` / `object` to the bare marker.
+ * Exact decimal text: the type {@link AggregateResult} gives an `avg` over an {@link ExactNumeric}
+ * field, a `long` included (the mean of integers is no integer). A string at run time.
  */
+export type DecimalText = string & ExactNumeric
+
+/**
+ * Whether `V`, null and undefined aside, is an {@link ExactNumeric} string. The marker is tested
+ * behind a `string` gate on purpose: a plain `string` is assignable to `string & ExactNumeric`,
+ * and `{}` / `object` to the bare marker.
+ */
+type IsExactNumeric<V> = [NonNullable<V>] extends [string]
+  ? [NonNullable<V>] extends [ExactNumeric]
+    ? true
+    : false
+  : false
+
+/** The fields a typed flat or inner `sum` / `avg` takes: {@link NumericColumns} and {@link ExactNumeric} strings. */
 type SummableNames<T> =
   | NumericColumns<T>
-  | {
-      [K in keyof T & string]-?: [NonNullable<T[K]>] extends [string]
-        ? [NonNullable<T[K]>] extends [ExactNumeric]
-          ? K
-          : never
-        : never
-    }[keyof T & string]
+  | { [K in keyof T & string]-?: IsExactNumeric<T[K]> extends true ? K : never }[keyof T & string]
 
 /** Calendar units a bucket truncates to. `'hour'` is the local wall-clock hour. */
 export type BucketUnit = 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year'
@@ -531,8 +538,9 @@ export type ValidAggSort<T, Q> = Q extends { controls: infer C extends { $sort: 
  * controls are closed, but a type argument inferred from a literal is not checked for unknown
  * keys (`{ $limit: 10, $sortt: … }` satisfies a closed constraint). `C` is the signature's
  * controls type (a union counts every member's keys); untyped controls accept any `$`-keyword.
- * Checks the top-level controls only; `unknown` when their keys are not literal (a
- * `Record<string, unknown>` variable).
+ * The controls of each `$with` entry are checked the same way against the controls `C` declares
+ * for that relation, at any depth. Controls whose keys are not literal (a `Record<string, unknown>`
+ * variable) are not checked, at any level, nor are those of a relation `C` declares no controls for.
  *
  * ```ts
  * find<const Q extends Uniquery<T>>(q: Q & ValidControls<UniqueryControls<T>, Q>): ...
@@ -541,10 +549,64 @@ export type ValidAggSort<T, Q> = Q extends { controls: infer C extends { $sort: 
 export type ValidControls<C, Q> = Q extends { controls: infer X extends object }
   ? string extends keyof X
     ? unknown
-    : { controls: { [K in keyof X]: K extends KeysOfUnion<C> ? X[K] : never } }
+    : { controls: CheckControls<C, X> }
   : unknown
 
 type KeysOfUnion<C> = C extends unknown ? keyof C : never
+
+/** The literal controls `X`, each key `C` does not declare mapped to `never`, `$with` entries checked too. */
+type CheckControls<C, X> = {
+  [K in keyof X]: K extends KeysOfUnion<C> ? (K extends '$with' ? ValidWith<C, X[K]> : X[K]) : never
+}
+
+/**
+ * A `$with` list `W`: each entry as written, with its literal controls checked against its
+ * relation's controls in `C`. The entry keeps its other keys (`name`, `filter`), so an entry
+ * literal never trips an excess-property check against this type. A list that passes is `W`
+ * itself: the signature intersects the query's `$with` with this type, and two distinct array
+ * types intersect member by member, at every call.
+ */
+type ValidWith<C, W> = SelfIfValid<W, { [I in keyof W]: ValidEntry<C, W[I]> }>
+
+/** `W` when it is assignable to its checked copy `V` (no key mapped to `never`), else `V`. */
+type SelfIfValid<W, V> = [W] extends [V] ? W : V
+
+/**
+ * An entry `E` with its literal controls checked against its relation's controls. Unchecked when
+ * `C` declares no `$with` list or no relation named `E`'s `name` (`any`, a `Record<string, unknown>`,
+ * an index signature): there is nothing to check against (a wrong name fails the base constraint).
+ */
+type ValidEntry<C, E> = E extends { name: infer N; controls: infer X extends object }
+  ? string extends keyof X
+    ? E
+    : RelationControls<C, N> extends infer RC
+      ? [RC] extends [never]
+        ? E
+        : { [P in keyof E]: P extends 'controls' ? CheckControls<RC, X> : E[P] }
+      : never
+  : E
+
+/** The controls `C`'s `$with` declares for the relation named `N`; `never` without one. */
+type RelationControls<C, N> = C extends { $with?: readonly (infer R)[] }
+  ? R extends { name: infer RN; controls?: infer RC }
+    ? N extends RN
+      ? RC
+      : never
+    : never
+  : never
+
+/** The `avg` of a non-number field of type `V`: {@link DecimalText} when it is {@link ExactNumeric}, nullable as `V`; else `V`. */
+type AvgOf<V> = IsExactNumeric<V> extends true ? DecimalText | Extract<V, null | undefined> : V
+
+/**
+ * The `sum` / `avg` of a number field of type `V`: `number`, `| null` when `V` admits `null` or
+ * `undefined` (a group whose values are all null or missing sums to null). An untyped field
+ * (`unknown`, `any`) is trusted as a number, as {@link NumericColumns} trusts it.
+ */
+type NumberSumOf<V> = unknown extends V ? number
+  : null extends V ? number | null
+  : undefined extends V ? number | null
+  : number
 
 /**
  * The `number | null` members of the expression entries in a `$select` (row-level aggregates over an
@@ -558,21 +620,36 @@ type ExprAliasMembers<Select extends readonly unknown[]> =
 /**
  * Infer the result row type from an aggregate query's $select.
  * Dimension fields preserve their original type from T.
- * Aggregate expressions: min/max/first/last preserve original type; sum/avg over a field that is
- * not a number (a decimal or a long, held as a string) keep the field's type too; others → number.
+ * Aggregate expressions: min/max/first/last preserve original type; sum / avg over a number field
+ * are `number`, `| null` when the field is optional or nullable; sum over a field that is not
+ * a number (a decimal or a long, held as a string) keeps the field's type, and avg over an
+ * {@link ExactNumeric} one is {@link DecimalText}, nullable as the field; others → number.
  * Expression aggregates and group-level expressions: `number | null`.
  * Calendar buckets: {@link CalendarBucketLabel}, `| null` when the source is optional or nullable.
+ *
+ * `GroupBy` is the query's `$groupBy`. An aggregate other than `count` / `countDistinct` (`0`
+ * then) is `| null` when it may read no row: in an ungrouped query (`GroupBy` empty: `[]`,
+ * `readonly []`, `never[]`; one row even over no input) and when it has a `$where` that may be
+ * set (no row of a group may match). A non-empty tuple, a `string[]` (a list held in a variable)
+ * and the default are grouped.
  */
 export type AggregateResult<
   T,
   Select extends readonly (string | AggregateExpr | BucketExpr | AggregateOfExpr | SelectArithExpr)[],
+  GroupBy extends readonly unknown[] = string[],
 > =
   { [K in Extract<Select[number], string> & keyof T]: T[K] }
   & { [A in Extract<Select[number], AggregateExpr> as ResolveAlias<A>]:
-      A extends { $fn: 'min' | 'max' | 'first' | 'last'; $field: infer F extends keyof T & string } ? T[F]
-      : A extends { $fn: 'sum' | 'avg'; $field: infer F extends keyof T & string }
-        ? F extends NumericColumns<T> ? number : T[F]
-        : number
+      A extends { $fn: 'count' | 'countDistinct' } ? number
+      : | (A extends { $fn: 'min' | 'max' | 'first' | 'last'; $field: infer F extends keyof T & string } ? T[F]
+          : A extends { $fn: 'sum' | 'avg'; $field: infer F extends keyof T & string }
+            ? F extends NumericColumns<T> ? NumberSumOf<T[F]>
+              : A extends { $fn: 'avg' } ? AvgOf<T[F]> : T[F]
+            : number)
+        // inline, not an alias: TypeScript then checks GroupBy once, not once per entry
+        | ([GroupBy] extends [readonly never[]] ? null
+          : A extends { $where: infer W } ? ([Exclude<W, undefined>] extends [never] ? never : null)
+          : never)
     }
   & ExprAliasMembers<Select>
   & { [B in Extract<Select[number], BucketExpr> as ResolveAlias<B>]:
@@ -661,13 +738,16 @@ export interface NestedAggregateQuery<
 type SelectEntry = string | AggregateExpr | BucketExpr | AggregateOfExpr | SelectArithExpr
 /** The `$select` array of a controls type, or an empty tuple. */
 type SelectOf<C> = C extends { $select: infer S extends readonly SelectEntry[] } ? S : []
+/** The `$groupBy` list of a controls type, or an empty tuple: no `$groupBy` is the ungrouped query. */
+type GroupByOf<C> = C extends { $groupBy: infer G extends readonly unknown[] } ? G : []
 /** Flatten an intersection into one object type. */
 type Flatten<X> = { [K in keyof X]: X[K] }
 
 /**
  * The row type of an inner level `S` (an {@link AggregateStage}) over table `T`: every
  * `$groupBy` dimension (typed from `T`, selected or not) plus every `$select` entry, typed
- * as {@link AggregateResult} types them.
+ * as {@link AggregateResult} types them, grouped ({@link ValidNested} rejects an empty inner
+ * `$groupBy`).
  */
 export type StageRow<T, S> = Flatten<
   AggregateResult<T, SelectOf<S>> &
@@ -676,9 +756,13 @@ export type StageRow<T, S> = Flatten<
       : unknown)
 >
 
-/** The result row of a two-level aggregate `Q` over table `T`: the outer `$select` over {@link StageRow}. */
+/**
+ * The result row of a two-level aggregate `Q` over table `T`: the outer `$select` over
+ * {@link StageRow}. An outer level without `$groupBy` (or with an empty one) is ungrouped, typed
+ * as {@link AggregateResult} types it.
+ */
 export type NestedAggregateResult<T, Q> = Q extends { controls: infer C extends { $from: unknown } }
-  ? AggregateResult<StageRow<T, C['$from']>, SelectOf<C>>
+  ? AggregateResult<StageRow<T, C['$from']>, SelectOf<C>, GroupByOf<C>>
   : never
 
 /**
@@ -725,7 +809,8 @@ type CheckOuterEntry<E, Col extends string, Num extends string> =
  * Validation type for two-level aggregate signatures, the {@link ValidGroupBy} of a
  * {@link NestedAggregateQuery}: maps to `never` (so the call fails to compile)
  *
- * - an inner `$groupBy` entry that is neither a dimension (`D`) nor an inner bucket alias;
+ * - an empty inner `$groupBy`, or an inner entry that is neither a dimension (`D`) nor an inner
+ *   bucket alias;
  * - an outer `$groupBy` entry that is neither an inner column nor an outer bucket alias;
  * - an outer `$select` entry naming something that is not an inner column (plain entries,
  *   `$field`, field lists, bucket sources, `$where` keys), `sum` / `avg` / an expression over
@@ -744,8 +829,11 @@ export type ValidNested<T, Q, D extends string = keyof T & string> =
       }
     : unknown
 
+/** The inner `$groupBy`: non-empty (the inner level is always grouped), each entry a dimension or a bucket alias. */
 type ValidStageGroupBy<S, D extends string> = S extends { $groupBy: infer G extends readonly unknown[]; $select?: infer Sel }
-  ? { $from: { $groupBy: { [K in keyof G]: G[K] extends D | BucketAliasesOf<Sel> ? G[K] : never } } }
+  ? [G] extends [readonly never[]]
+    ? { $from: { $groupBy: [D | BucketAliasesOf<Sel>, ...unknown[]] } }
+    : { $from: { $groupBy: { [K in keyof G]: G[K] extends D | BucketAliasesOf<Sel> ? G[K] : never } } }
   : unknown
 
 type ValidOuter<C, Col extends string, Num extends string> = (C extends {

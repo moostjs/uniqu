@@ -27,6 +27,8 @@ import type {
   ValidNested,
   ValidControls,
   ExactNumeric,
+  DecimalText,
+  TypedWithRelation,
 } from './types'
 
 interface Ticket {
@@ -40,7 +42,7 @@ interface Ticket {
 declare function aggregate<const Q extends AggregateQuery<Ticket>>(
   q: Q & ValidGroupBy<Ticket, Q> & ValidAggSort<Ticket, Q> & ValidControls<AggregateControls<Ticket>, Q>,
 ): Q['controls']['$select'] extends readonly (string | object)[]
-  ? AggregateResult<Ticket, NonNullable<Q['controls']['$select']>>[]
+  ? AggregateResult<Ticket, NonNullable<Q['controls']['$select']>, Q['controls']['$groupBy']>[]
   : never
 
 describe('ResolveAlias', () => {
@@ -273,7 +275,8 @@ describe('AggregateResult: sum / avg over a decimal (string) field', () => {
 
   it('stays number over a number field, an untyped field, and for count / countDistinct', () => {
     expectTypeOf<Row['units']>().toEqualTypeOf<number>()
-    expectTypeOf<Row['avgWeight']>().toEqualTypeOf<number>()
+    // an optional number field: a group whose values are all missing averages to null
+    expectTypeOf<Row['avgWeight']>().toEqualTypeOf<number | null>()
     expectTypeOf<Row['r']>().toEqualTypeOf<number>()
     expectTypeOf<Row['m']>().toEqualTypeOf<number>()
     expectTypeOf<Row['n']>().toEqualTypeOf<number>()
@@ -750,16 +753,6 @@ describe('conditional aggregates (FW-43)', () => {
     }
     expectTypeOf(badField).toExtend<object>()
   })
-
-  it('a conditional aggregate is still typed as a number under its alias', () => {
-    const rows = aggregate({
-      controls: {
-        $select: ['status', { $fn: 'count', $field: '*', $as: 'open', $where: { status: 'open' } }],
-        $groupBy: ['status'],
-      },
-    })
-    expectTypeOf(rows[0].open).toEqualTypeOf<number>()
-  })
 })
 
 declare function nested<const Q extends NestedAggregateQuery<Ticket>>(
@@ -972,6 +965,15 @@ interface Sale {
   soldAt: number
 }
 
+/** A long with a marker of its own: a type `toEqualTypeOf` tells apart from decimal text. */
+type int64 = long & { readonly __int64?: true }
+
+interface Counter {
+  region: string
+  views: int64
+  refund: int64 | null
+}
+
 /** A table with no number field: a uuid id, a decimal and a long. */
 interface Ledger {
   id: string
@@ -982,7 +984,7 @@ interface Ledger {
 declare function aggregateSales<const Q extends AggregateQuery<Sale>>(
   q: Q & ValidGroupBy<Sale, Q> & ValidControls<AggregateControls<Sale>, Q>,
 ): Q['controls']['$select'] extends readonly (string | object)[]
-  ? AggregateResult<Sale, NonNullable<Q['controls']['$select']>>[]
+  ? AggregateResult<Sale, NonNullable<Q['controls']['$select']>, Q['controls']['$groupBy']>[]
   : never
 
 declare function nestedSales<const Q extends NestedAggregateQuery<Sale>>(
@@ -1004,15 +1006,38 @@ describe('AggregateResult over a long field', () => {
     ]
   >
 
-  // Why: a long is exact text on every adapter, so its sum / avg / min / max read back as text,
+  // Why: a long is exact text on every adapter, so its sum / min / max / first read back as text,
   // the rule decimals follow; typing them `number` would invite `a + b` concatenation.
-  it('sum / avg / min / max / first keep the string type, nullable included', () => {
+  it('sum / min / max / first keep the long type, nullable included', () => {
     expectTypeOf<Row['s']>().toEqualTypeOf<long>()
-    expectTypeOf<Row['a']>().toEqualTypeOf<long>()
     expectTypeOf<Row['lo']>().toEqualTypeOf<long>()
     expectTypeOf<Row['hi']>().toEqualTypeOf<long>()
     expectTypeOf<Row['r']>().toEqualTypeOf<long | null>()
     expectTypeOf<Row['f']>().toEqualTypeOf<long | null>()
+  })
+
+  // Why: the mean of integers is no integer, and every runtime answers an avg of a long as decimal
+  // text, but the declared type was the field's own (`long`). `DecimalText` names what the value
+  // is, in the declared type and on hover; it does not stop integer use: atscript's `long` and
+  // `decimal` are the same structural type as `DecimalText`, which also fits a branded long, so
+  // `BigInt(row.a)` still compiles. `Counter` holds a long with a marker of its own, so this test
+  // can tell the field's type from `DecimalText`; it is the one test that pins the `DecimalText` part.
+  it('types avg of a long as decimal text, nullable as the field; sum stays the long', () => {
+    type R = AggregateResult<
+      Counter,
+      [
+        { $fn: 'avg'; $field: 'views'; $as: 'a' },
+        { $fn: 'avg'; $field: 'refund'; $as: 'r' },
+        { $fn: 'sum'; $field: 'views'; $as: 's' },
+        { $fn: 'sum'; $field: 'refund'; $as: 'sr' },
+      ]
+    >
+    expectTypeOf<R['a']>().toEqualTypeOf<DecimalText>()
+    expectTypeOf<R['r']>().toEqualTypeOf<DecimalText | null>()
+    expectTypeOf<R['s']>().toEqualTypeOf<int64>()
+    expectTypeOf<R['sr']>().toEqualTypeOf<int64 | null>()
+    type Inner = StageRow<Counter, { $groupBy: ['region']; $select: [{ $fn: 'avg'; $field: 'views'; $as: 'a' }] }>
+    expectTypeOf<Inner['a']>().toEqualTypeOf<DecimalText>()
   })
 
   // Why: counting a long column is still a count.
@@ -1028,6 +1053,217 @@ describe('AggregateResult over a long field', () => {
     })
     expectTypeOf(rows[0].sum_views).toEqualTypeOf<long>()
     expectTypeOf(rows[0].units).toEqualTypeOf<number>()
+  })
+})
+
+describe('ungrouped aggregates ($groupBy: [])', () => {
+  // Why: an ungrouped aggregate answers one row even over no input rows (an empty table, a filter
+  // that matches nothing), and there every aggregate but a count is null; typed non-null,
+  // `row.total.toFixed(2)` compiled and threw on an empty table.
+  it('sum / avg / min / max / first / last of a non-null field are nullable; count / countDistinct stay numbers', () => {
+    const rows = aggregate({
+      controls: {
+        $groupBy: [],
+        $select: [
+          { $fn: 'sum', $field: 'points', $as: 'total' },
+          { $fn: 'avg', $field: 'points', $as: 'mean' },
+          { $fn: 'min', $field: 'points', $as: 'lo' },
+          { $fn: 'max', $field: 'openedAt', $as: 'hi' },
+          { $fn: 'first', $field: 'status', $as: 'f' },
+          { $fn: 'last', $field: 'closedAt', $as: 'l' },
+          { $fn: 'count', $field: '*', $as: 'n' },
+          { $fn: 'countDistinct', $field: 'status', $as: 'nd' },
+        ],
+        $rowOrder: { openedAt: 1 },
+      },
+    })
+    expectTypeOf(rows[0].total).toEqualTypeOf<number | null>()
+    expectTypeOf(rows[0].mean).toEqualTypeOf<number | null>()
+    expectTypeOf(rows[0].lo).toEqualTypeOf<number | null>()
+    expectTypeOf(rows[0].hi).toEqualTypeOf<number | null>()
+    expectTypeOf(rows[0].f).toEqualTypeOf<string | null>()
+    expectTypeOf(rows[0].l).toEqualTypeOf<number | undefined | null>()
+    expectTypeOf(rows[0].n).toEqualTypeOf<number>()
+    expectTypeOf(rows[0].nd).toEqualTypeOf<number>()
+  })
+
+  // Why: an `as const` query holds a `readonly []`, an empty list in a variable a `never[]`; both
+  // are the ungrouped query.
+  it('an empty readonly tuple and never[] are ungrouped too', () => {
+    type Sel = [{ $fn: 'sum'; $field: 'points'; $as: 'total' }, { $fn: 'count'; $field: '*'; $as: 'n' }]
+    expectTypeOf<AggregateResult<Ticket, Sel, readonly []>['total']>().toEqualTypeOf<number | null>()
+    expectTypeOf<AggregateResult<Ticket, Sel, never[]>['total']>().toEqualTypeOf<number | null>()
+    expectTypeOf<AggregateResult<Ticket, Sel, never[]>['n']>().toEqualTypeOf<number>()
+  })
+
+  // Why: a group holds at least one row, so a grouped sum of a non-null field is never null. A
+  // `$groupBy` held in a variable (`string[]`) cannot be told from an empty one; it is typed as
+  // grouped, so ordinary grouped code keeps its non-null columns.
+  it('grouped stays non-null: a non-empty tuple, string[] and the default', () => {
+    const rows = aggregate({
+      controls: {
+        $groupBy: ['status'],
+        $select: ['status', { $fn: 'sum', $field: 'points', $as: 'total' }, { $fn: 'min', $field: 'points', $as: 'lo' }],
+      },
+    })
+    expectTypeOf(rows[0].total).toEqualTypeOf<number>()
+    expectTypeOf(rows[0].lo).toEqualTypeOf<number>()
+    type Sel = [{ $fn: 'sum'; $field: 'points'; $as: 'total' }]
+    expectTypeOf<AggregateResult<Ticket, Sel, string[]>['total']>().toEqualTypeOf<number>()
+    expectTypeOf<AggregateResult<Ticket, Sel>['total']>().toEqualTypeOf<number>()
+  })
+
+  // Why: the decimal text of an avg over a decimal is null over no rows like any other value; the
+  // exact sum keeps the field's type, nullable. This test pins the `| null` part only: `decimal`
+  // and `DecimalText` are one type, so the `DecimalText` part is pinned by the branded-long test.
+  it('types an ungrouped avg of a decimal as DecimalText | null', () => {
+    const rows = aggregateSales({
+      controls: {
+        $groupBy: [],
+        $select: [{ $fn: 'avg', $field: 'total', $as: 'avgTotal' }, { $fn: 'sum', $field: 'total', $as: 'sumTotal' }],
+      },
+    })
+    expectTypeOf(rows[0].avgTotal).toEqualTypeOf<DecimalText | null>()
+    expectTypeOf(rows[0].sumTotal).toEqualTypeOf<decimal | null>()
+  })
+
+  // Why: the outer level of a two-level aggregate without a `$groupBy`, or with an empty one, is
+  // one row over all inner rows, and an inner `$having` can leave none: the same rule. The inner
+  // level is always grouped (an empty inner `$groupBy` is refused), so its columns stay as typed.
+  it('two-level: an ungrouped outer level is nullable, a grouped one is not', () => {
+    const noGroupBy = nested({
+      controls: {
+        $from: { $groupBy: ['status'], $select: [{ $fn: 'sum', $field: 'points', $as: 't' }] },
+        $select: [{ $fn: 'avg', $field: 't', $as: 'avgT' }, { $fn: 'max', $field: 't', $as: 'top' }, { $fn: 'count', $field: '*', $as: 'groups' }],
+      },
+    })
+    expectTypeOf(noGroupBy[0].avgT).toEqualTypeOf<number | null>()
+    expectTypeOf(noGroupBy[0].top).toEqualTypeOf<number | null>()
+    expectTypeOf(noGroupBy[0].groups).toEqualTypeOf<number>()
+    const empty = nested({
+      controls: {
+        $from: { $groupBy: ['status'], $select: [{ $fn: 'sum', $field: 'points', $as: 't' }] },
+        $groupBy: [],
+        $select: [{ $fn: 'sum', $field: 't', $as: 's' }],
+      },
+    })
+    expectTypeOf(empty[0].s).toEqualTypeOf<number | null>()
+    const grouped = nested({
+      controls: {
+        $from: { $groupBy: ['status'], $select: [{ $fn: 'sum', $field: 'points', $as: 't' }] },
+        $groupBy: ['status'],
+        $select: ['status', { $fn: 'avg', $field: 't', $as: 'avgT' }],
+      },
+    })
+    expectTypeOf(grouped[0].avgT).toEqualTypeOf<number>()
+  })
+
+  // Why: the inner level of a two-level aggregate is always grouped; an empty inner `$groupBy`
+  // compiled and was refused only at run time (`AGG_NESTED_UNGROUPED`).
+  it('two-level: an empty inner $groupBy does not compile', () => {
+    nested({
+      controls: {
+        $from: {
+          // @ts-expect-error — the inner level needs at least one $groupBy entry
+          $groupBy: [],
+          $select: [{ $fn: 'count', $field: '*', $as: 'n' }],
+        },
+        $select: [{ $fn: 'sum', $field: 'n', $as: 's' }],
+      },
+    })
+  })
+})
+
+describe('conditional aggregates ($where) are nullable', () => {
+  // Why: a conditional aggregate reads only the rows its `$where` matches (SQL FILTER), and a group
+  // may hold none: its sum / avg / min / max is then null on every adapter, while a count is 0.
+  // Typed non-null, a grouped `row.openPoints.toFixed()` compiled and threw.
+  it('in a grouped query: sum / avg / min / max with $where are nullable; count / countDistinct stay numbers', () => {
+    const open = { status: 'open' }
+    const rows = aggregate({
+      controls: {
+        $groupBy: ['status'],
+        $select: [
+          'status',
+          { $fn: 'sum', $field: 'points', $as: 'openPoints', $where: open },
+          { $fn: 'avg', $field: 'points', $as: 'openAvg', $where: open },
+          { $fn: 'min', $field: 'points', $as: 'openMin', $where: open },
+          { $fn: 'max', $field: 'openedAt', $as: 'lastOpened', $where: { points: { $gt: 5 } } },
+          { $fn: 'count', $field: '*', $as: 'openCount', $where: open },
+          { $fn: 'countDistinct', $field: 'points', $as: 'openSizes', $where: open },
+          { $fn: 'sum', $field: 'points', $as: 'allPoints' },
+        ],
+      },
+    })
+    expectTypeOf(rows[0].openPoints).toEqualTypeOf<number | null>()
+    expectTypeOf(rows[0].openAvg).toEqualTypeOf<number | null>()
+    expectTypeOf(rows[0].openMin).toEqualTypeOf<number | null>()
+    expectTypeOf(rows[0].lastOpened).toEqualTypeOf<number | null>()
+    expectTypeOf(rows[0].openCount).toEqualTypeOf<number>()
+    expectTypeOf(rows[0].openSizes).toEqualTypeOf<number>()
+    expectTypeOf(rows[0].allPoints).toEqualTypeOf<number>()
+  })
+
+  // Why: the decimal text of a conditional avg over a decimal is null for a group with no matching
+  // row too. This test pins the `| null` part only: `decimal` and `DecimalText` are one type, so the
+  // `DecimalText` part is pinned by the branded-long test.
+  it('types a grouped conditional avg of a decimal as DecimalText | null', () => {
+    const rows = aggregateSales({
+      controls: {
+        $groupBy: ['region'],
+        $select: ['region', { $fn: 'avg', $field: 'total', $as: 'bigAvg', $where: { qty: { $gt: 10 } } }],
+      },
+    })
+    expectTypeOf(rows[0].bigAvg).toEqualTypeOf<DecimalText | null>()
+  })
+
+  // Why: both levels of a two-level aggregate follow the rule: a conditional inner aggregate is a
+  // nullable inner column (so an outer max over it is nullable, grouped or not), and a conditional
+  // outer aggregate is nullable in a grouped outer level.
+  it('two-level: conditional aggregates are nullable at both levels', () => {
+    const rows = nested({
+      controls: {
+        $from: {
+          $groupBy: ['status'],
+          $select: [
+            { $fn: 'sum', $field: 'points', $as: 'bigPoints', $where: { points: { $gt: 5 } } },
+            { $fn: 'count', $field: '*', $as: 'n' },
+          ],
+        },
+        $groupBy: ['status'],
+        $select: [
+          'status',
+          { $fn: 'max', $field: 'bigPoints', $as: 'topBig' },
+          { $fn: 'sum', $field: 'n', $as: 'busy', $where: { n: { $gt: 1 } } },
+        ],
+      },
+    })
+    expectTypeOf(rows[0].topBig).toEqualTypeOf<number | null>()
+    expectTypeOf(rows[0].busy).toEqualTypeOf<number | null>()
+  })
+
+  // Why: a `$where` that may be `undefined` (a condition switched on by a flag, a filter variable
+  // that may be unset) is a conditional aggregate whenever it is set; only a `$where` that is
+  // always `undefined` is no condition.
+  it('a $where that may be undefined is conditional; an always-undefined one is not', () => {
+    const onlyOpen = Math.random() > 0.5
+    const cond = undefined as FilterExpr<Ticket> | undefined
+    const rows = aggregate({
+      controls: {
+        $groupBy: ['status'],
+        $select: [
+          'status',
+          { $fn: 'sum', $field: 'points', $as: 'flagged', $where: onlyOpen ? { status: 'open' } : undefined },
+          { $fn: 'sum', $field: 'points', $as: 'byVar', $where: cond },
+          { $fn: 'count', $field: '*', $as: 'n', $where: cond },
+          { $fn: 'sum', $field: 'points', $as: 'none', $where: undefined },
+        ],
+      },
+    })
+    expectTypeOf(rows[0].flagged).toEqualTypeOf<number | null>()
+    expectTypeOf(rows[0].byVar).toEqualTypeOf<number | null>()
+    expectTypeOf(rows[0].n).toEqualTypeOf<number>()
+    expectTypeOf(rows[0].none).toEqualTypeOf<number>()
   })
 })
 
@@ -1175,17 +1411,22 @@ describe('two-level: an inner sum / avg of a decimal or long is no number', () =
         ],
       },
     })
-    expectTypeOf(rows[0].u).toEqualTypeOf<number>()
-    expectTypeOf(rows[0].top).toEqualTypeOf<decimal>()
+    // the outer level has no `$groupBy`: ungrouped, so `sum` / `max` are nullable
+    expectTypeOf(rows[0].u).toEqualTypeOf<number | null>()
+    expectTypeOf(rows[0].top).toEqualTypeOf<decimal | null>()
     expectTypeOf(rows[0].d).toEqualTypeOf<number>()
   })
 })
 
 // ── closed typed controls, `sum` / `avg` field types ──
 
+interface OwnerTeamT {
+  __ownProps: { id: string; title: string }
+  __navProps: {}
+}
 interface OwnerT {
   __ownProps: { id: string; name: string }
-  __navProps: {}
+  __navProps: { team?: OwnerTeamT | null }
 }
 declare function findPlain<const Q extends Uniquery<Ticket>>(q: Q): void
 declare function findWithNav<const Q extends Uniquery<Ticket, { owner?: OwnerT | null }>>(q: Q): void
@@ -1346,6 +1587,208 @@ describe('ValidControls (generic signatures)', () => {
     expectTypeOf<ValidControls<UniqueryControls, { controls: { $anything: 1 } }>>().toEqualTypeOf<{
       controls: { $anything: 1 }
     }>()
+  })
+})
+
+type RelatedNav = { owner?: OwnerT | null; watchers: OwnerT[] }
+declare function findRelated<const Q extends Uniquery<Ticket, RelatedNav>>(
+  q: Q & ValidControls<UniqueryControls<Ticket, RelatedNav>, Q>,
+): void
+/** A consumer's own controls type whose `$with` is a readonly list, so an `as const` list fits. */
+type ReadonlyWithControls = { $limit?: number; $with?: readonly TypedWithRelation<RelatedNav>[] }
+declare function findReadonlyWith<const Q extends { controls?: ReadonlyWithControls }>(
+  q: Q & ValidControls<ReadonlyWithControls, Q>,
+): void
+
+describe('ValidControls checks the controls of $with entries', () => {
+  // Why: the check covered the top-level controls only, so a misspelled keyword next to a valid
+  // one in a relation's own controls compiled (the inferred entry is not checked for unknown keys).
+  it('rejects a misspelled keyword next to known ones in a typed $with entry', () => {
+    findRelated({
+      controls: {
+        $limit: 10,
+        $with: [
+          {
+            name: 'owner',
+            controls: {
+              $select: ['name'],
+              // @ts-expect-error — '$sortt' is not a control
+              $sortt: { name: 1 },
+            },
+          },
+        ],
+      },
+    })
+    findRelated({
+      controls: {
+        $with: [
+          'owner',
+          {
+            name: 'watchers',
+            controls: {
+              $limit: 5,
+              // @ts-expect-error — '$skp' is not a control
+              $skp: 5,
+            },
+          },
+        ],
+      },
+    })
+  })
+
+  // Why: a relation's controls hold a `$with` of their own, typed by the target's relations; the
+  // check follows it down, as far as the query nests.
+  it('rejects it in a nested relation of a relation', () => {
+    findRelated({
+      controls: {
+        $with: [
+          {
+            name: 'owner',
+            controls: {
+              $with: [
+                {
+                  name: 'team',
+                  controls: {
+                    $limit: 1,
+                    // @ts-expect-error — '$selct' is not a control
+                    $selct: ['title'],
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    })
+  })
+
+  // Why: the check must not refuse what the relation's controls declare, at any depth, beside
+  // string entries and entries without controls.
+  it('accepts valid nested controls', () => {
+    findRelated({
+      filter: { status: 'open' },
+      controls: {
+        $limit: 10,
+        $with: [
+          'watchers',
+          {
+            name: 'owner',
+            filter: { name: 'x' },
+            controls: {
+              $select: ['id', 'name'],
+              $sort: { name: 1 },
+              $with: ['team', { name: 'team', controls: { $select: ['title'], $limit: 1 } }],
+            },
+          },
+          { name: 'watchers' },
+        ],
+      },
+    })
+    type C = UniqueryControls<Ticket, RelatedNav>
+    expectTypeOf<
+      ValidControls<C, { controls: { $with: [{ name: 'owner'; controls: { $limit: 1; $sortt: 1 } }] } }>
+    >().toEqualTypeOf<{ controls: { $with: [{ name: 'owner'; controls: { $limit: 1; $sortt: never } }] } }>()
+  })
+
+  // Why: a relation's controls built at run time (a `Record<string, unknown>`), or a `$with` list
+  // held in a variable, have no literal keys to check; the check must not map them to `never`.
+  it('passes nested controls whose keys are not literal', () => {
+    const built: Record<string, unknown> = {}
+    const relations: TypedWithRelation<RelatedNav>[] = ['owner']
+    findRelated({ controls: { $limit: 1, $with: [{ name: 'owner', controls: built }] } })
+    findRelated({ controls: { $limit: 1, $with: relations } })
+    expectTypeOf<
+      ValidControls<UniqueryControls<Ticket, RelatedNav>, { controls: { $with: [{ name: 'owner'; controls: Record<string, unknown> }] } }>
+    >().toEqualTypeOf<{ controls: { $with: [{ name: 'owner'; controls: Record<string, unknown> }] } }>()
+  })
+
+  // Why: an untyped relation's controls pass any `$`-keyword through, nested ones too.
+  it('keeps untyped relations open', () => {
+    expectTypeOf<
+      ValidControls<UniqueryControls, { controls: { $with: [{ name: 'any'; controls: { $limit: 1; $search: 'x' } }] } }>
+    >().toEqualTypeOf<{ controls: { $with: [{ name: 'any'; controls: { $limit: 1; $search: 'x' } }] } }>()
+  })
+
+  // Why: a check type holding only an entry's `controls` made a valid entry fail against a controls
+  // type whose `$with` is a readonly list: the entry literal met that type alone, and its `name` /
+  // `filter` were excess properties. The check keeps the entry's other keys.
+  it('works where the controls type declares $with as a readonly list', () => {
+    findReadonlyWith({
+      controls: { $limit: 1, $with: ['owner', { name: 'owner', filter: { name: 'x' }, controls: { $select: ['name'] } }] },
+    })
+    findReadonlyWith({
+      controls: {
+        $with: [
+          {
+            name: 'owner',
+            controls: {
+              $limit: 1,
+              // @ts-expect-error — '$sortt' is not a control
+              $sortt: { name: 1 },
+            },
+          },
+        ],
+      },
+    })
+  })
+
+  // Why: a controls type that declares no `$with` list (`any`, a `Record<string, unknown>`, a
+  // relation whose controls are a `Record<string, unknown>` one level down) has no relation
+  // controls to check against; the entry check mapped every key of an entry's controls to `never`,
+  // so code that compiled before the `$with` check failed.
+  it('leaves entries unchecked where the controls type declares no relation controls', () => {
+    type Loose = Record<string, unknown>
+    type Mine = { $limit?: number; $with?: { name: string; controls?: Record<string, unknown> }[] }
+    expectTypeOf<
+      ValidControls<Loose, { controls: { $limit: 1; $with: [{ name: 'x'; controls: { $limit: 1 } }] } }>
+    >().toEqualTypeOf<{ controls: { $limit: 1; $with: [{ name: 'x'; controls: { $limit: 1 } }] } }>()
+    expectTypeOf<
+      ValidControls<any, { controls: { $with: [{ name: 'x'; controls: { $limit: 1 } }] } }>
+    >().toEqualTypeOf<{ controls: { $with: [{ name: 'x'; controls: { $limit: 1 } }] } }>()
+    type Deep = { controls: { $with: [{ name: 'a'; controls: { $limit: 1; $with: [{ name: 'b'; controls: { $limit: 1 } }] } }] } }
+    expectTypeOf<ValidControls<Mine, Deep>>().toEqualTypeOf<Deep>()
+  })
+})
+
+describe('sum / avg over an optional or nullable number field are nullable', () => {
+  // Why: a sum / avg skips null and missing values, and a group whose values are all null or
+  // missing sums to null on every adapter (SQL semantics); `max` over the same field was already
+  // `number | null`, but `sum` / `avg` were typed `number`.
+  it('grouped sum / avg over an optional or nullable number field are | null; a non-null field stays number', () => {
+    const rows = aggregate({
+      controls: {
+        $groupBy: ['status'],
+        $select: [
+          'status',
+          { $fn: 'sum', $field: 'reviewedAt', $as: 'sumReviewed' },
+          { $fn: 'avg', $field: 'reviewedAt', $as: 'avgReviewed' },
+          { $fn: 'sum', $field: 'closedAt', $as: 'sumClosed' },
+          { $fn: 'avg', $field: 'closedAt', $as: 'avgClosed' },
+          { $fn: 'sum', $field: 'points', $as: 'sumPoints' },
+          { $fn: 'avg', $field: 'points', $as: 'avgPoints' },
+        ],
+      },
+    })
+    expectTypeOf(rows[0].sumReviewed).toEqualTypeOf<number | null>()
+    expectTypeOf(rows[0].avgReviewed).toEqualTypeOf<number | null>()
+    expectTypeOf(rows[0].sumClosed).toEqualTypeOf<number | null>()
+    expectTypeOf(rows[0].avgClosed).toEqualTypeOf<number | null>()
+    expectTypeOf(rows[0].sumPoints).toEqualTypeOf<number>()
+    expectTypeOf(rows[0].avgPoints).toEqualTypeOf<number>()
+  })
+
+  // Why: an inner sum over a nullable field is a nullable inner column, so the outer level reads it
+  // as one: its max is nullable, and it stays a numeric operand of an outer sum.
+  it('two-level: an inner sum over a nullable field is a nullable inner column', () => {
+    const rows = nested({
+      controls: {
+        $from: { $groupBy: ['status'], $select: [{ $fn: 'sum', $field: 'reviewedAt', $as: 'r' }] },
+        $groupBy: ['status'],
+        $select: ['status', { $fn: 'max', $field: 'r', $as: 'topR' }, { $fn: 'sum', $field: 'r', $as: 'sumR' }],
+      },
+    })
+    expectTypeOf(rows[0].topR).toEqualTypeOf<number | null>()
+    expectTypeOf(rows[0].sumR).toEqualTypeOf<number | null>()
   })
 })
 
