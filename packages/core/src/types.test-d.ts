@@ -244,6 +244,7 @@ describe('AggregateResult: sum / avg over a decimal (string) field', () => {
     region: string
     total: decimal
     discount: decimal | null
+    rebate?: decimal
     qty: number
     weight?: number
     raw: any
@@ -263,6 +264,9 @@ describe('AggregateResult: sum / avg over a decimal (string) field', () => {
       { $fn: 'count'; $field: 'total'; $as: 'n' },
       { $fn: 'countDistinct'; $field: 'total'; $as: 'nd' },
       { $fn: 'max'; $field: 'total'; $as: 'top' },
+      { $fn: 'sum'; $field: 'rebate'; $as: 'rebates' },
+      { $fn: 'avg'; $field: 'rebate'; $as: 'avgRebate' },
+      { $fn: 'max'; $field: 'rebate'; $as: 'topRebate' },
     ]
   >
 
@@ -271,6 +275,14 @@ describe('AggregateResult: sum / avg over a decimal (string) field', () => {
     expectTypeOf<Row['avgTotal']>().toEqualTypeOf<decimal>()
     expectTypeOf<Row['sum_total']>().toEqualTypeOf<decimal>()
     expectTypeOf<Row['disc']>().toEqualTypeOf<decimal | null>()
+  })
+
+  // Why: an optional decimal's sum / avg / max were typed `| undefined`, but a group whose values
+  // are all missing answers `null` on every adapter.
+  it('answers a missing value of an optional decimal with null, never undefined', () => {
+    expectTypeOf<Row['rebates']>().toEqualTypeOf<decimal | null>()
+    expectTypeOf<Row['avgRebate']>().toEqualTypeOf<DecimalText | null>()
+    expectTypeOf<Row['topRebate']>().toEqualTypeOf<decimal | null>()
   })
 
   it('stays number over a number field, an untyped field, and for count / countDistinct', () => {
@@ -582,10 +594,12 @@ describe('arithmetic expressions, first / last and $rowOrder', () => {
   type Sel = typeof select
 
   it('infers number | null for expressions and T[F] for first / last', () => {
+    // Why: an optional field's first / last / min / max was typed `| undefined`, but every adapter
+    // answers a missing value with `null` — a `!== undefined` guard let `null` through.
     expectTypeOf<AggregateResult<Ticket, Sel>['weighted']>().toEqualTypeOf<number | null>()
     expectTypeOf<AggregateResult<Ticket, Sel>['ratio']>().toEqualTypeOf<number | null>()
     expectTypeOf<AggregateResult<Ticket, Sel>['n']>().toEqualTypeOf<number>()
-    expectTypeOf<AggregateResult<Ticket, Sel>['firstClosed']>().toEqualTypeOf<number | undefined>()
+    expectTypeOf<AggregateResult<Ticket, Sel>['firstClosed']>().toEqualTypeOf<number | null>()
     expectTypeOf<AggregateResult<Ticket, Sel>['lastStatus']>().toEqualTypeOf<string>()
     expectTypeOf<AggregateResult<Ticket, Sel>['status']>().toEqualTypeOf<string>()
   })
@@ -785,7 +799,7 @@ describe('two-level aggregates (FW-42)', () => {
       status: string
       day: string
       n: number
-      lastClosed: number | undefined
+      lastClosed: number | null
       countDistinct_points_status: number
     }>()
   })
@@ -1082,7 +1096,7 @@ describe('ungrouped aggregates ($groupBy: [])', () => {
     expectTypeOf(rows[0].lo).toEqualTypeOf<number | null>()
     expectTypeOf(rows[0].hi).toEqualTypeOf<number | null>()
     expectTypeOf(rows[0].f).toEqualTypeOf<string | null>()
-    expectTypeOf(rows[0].l).toEqualTypeOf<number | undefined | null>()
+    expectTypeOf(rows[0].l).toEqualTypeOf<number | null>()
     expectTypeOf(rows[0].n).toEqualTypeOf<number>()
     expectTypeOf(rows[0].nd).toEqualTypeOf<number>()
   })

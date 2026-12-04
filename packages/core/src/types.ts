@@ -595,6 +595,12 @@ type RelationControls<C, N> = C extends { $with?: readonly (infer R)[] }
     : never
   : never
 
+/**
+ * A value aggregate over a field of type `V`: a missing value (`undefined`, an optional field)
+ * answers `null`, as every adapter answers no value.
+ */
+type NullForMissing<V> = undefined extends V ? Exclude<V, undefined> | null : V
+
 /** The `avg` of a non-number field of type `V`: {@link DecimalText} when it is {@link ExactNumeric}, nullable as `V`; else `V`. */
 type AvgOf<V> = IsExactNumeric<V> extends true ? DecimalText | Extract<V, null | undefined> : V
 
@@ -620,10 +626,12 @@ type ExprAliasMembers<Select extends readonly unknown[]> =
 /**
  * Infer the result row type from an aggregate query's $select.
  * Dimension fields preserve their original type from T.
- * Aggregate expressions: min/max/first/last preserve original type; sum / avg over a number field
+ * Aggregate expressions: min/max/first/last keep the field's type, a missing value (`undefined`,
+ * an optional field) answered as `null`; sum / avg over a number field
  * are `number`, `| null` when the field is optional or nullable; sum over a field that is not
  * a number (a decimal or a long, held as a string) keeps the field's type, and avg over an
- * {@link ExactNumeric} one is {@link DecimalText}, nullable as the field; others → number.
+ * {@link ExactNumeric} one is {@link DecimalText}, nullable as the field (`null`, never `undefined`);
+ * others → number.
  * Expression aggregates and group-level expressions: `number | null`.
  * Calendar buckets: {@link CalendarBucketLabel}, `| null` when the source is optional or nullable.
  *
@@ -641,10 +649,11 @@ export type AggregateResult<
   { [K in Extract<Select[number], string> & keyof T]: T[K] }
   & { [A in Extract<Select[number], AggregateExpr> as ResolveAlias<A>]:
       A extends { $fn: 'count' | 'countDistinct' } ? number
-      : | (A extends { $fn: 'min' | 'max' | 'first' | 'last'; $field: infer F extends keyof T & string } ? T[F]
+      : | (A extends { $fn: 'min' | 'max' | 'first' | 'last'; $field: infer F extends keyof T & string }
+          ? NullForMissing<T[F]>
           : A extends { $fn: 'sum' | 'avg'; $field: infer F extends keyof T & string }
             ? F extends NumericColumns<T> ? NumberSumOf<T[F]>
-              : A extends { $fn: 'avg' } ? AvgOf<T[F]> : T[F]
+              : NullForMissing<A extends { $fn: 'avg' } ? AvgOf<T[F]> : T[F]>
             : number)
         // inline, not an alias: TypeScript then checks GroupBy once, not once per entry
         | ([GroupBy] extends [readonly never[]] ? null
