@@ -156,7 +156,9 @@ function serializeComparison(field: string, op: string, value: unknown): string 
     case '$exists':
       return value ? `$exists=${field}` : `$!exists=${field}`
     default:
-      return `${field}${op}${ser(value)}`
+      // An operator with no URL syntax (`$size`, anything outside the filter format) would
+      // write a segment `parseUrl` cannot read back.
+      throw new TypeError(`${op} on "${field}" cannot be expressed in a URL`)
   }
 }
 

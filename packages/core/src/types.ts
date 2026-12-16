@@ -8,7 +8,10 @@
  */
 export type Primitive = string | number | boolean | null | RegExp | Date
 
-/** All comparison operators supported by the filter format. */
+/**
+ * All comparison operators supported by the filter format. On an array field the
+ * value operators test its elements (containment); `$size` compares its length.
+ */
 export type ComparisonOp =
   | '$eq'
   | '$ne'
@@ -20,26 +23,45 @@ export type ComparisonOp =
   | '$nin'
   | '$regex'
   | '$exists'
+  | '$size'
 
 /**
- * Per-field typed operator map. When `V` is the field's value type, operators
- * are constrained accordingly:
- * - `$regex` is only available when `V` extends `string`
- * - `$gt/$gte/$lt/$lte` are only available when `V` extends `number | string | Date`
+ * What a filter compares a field with: the element of an array field (`E[]` / `readonly E[]`),
+ * the field's own type otherwise, a fixed-length tuple included. Distributes over a union, so
+ * `string[] | null` compares as `string | null`.
  */
-export type FieldOpsFor<V> = {
-  $eq?: V
-  $ne?: V
-  $in?: V[]
-  $nin?: V[]
-  $exists?: boolean
-} & (V extends string ? { $regex?: RegExp | string } : {}) &
-  (V extends number | string | Date
-    ? { $gt?: V; $gte?: V; $lt?: V; $lte?: V }
-    : {})
+type Comparand<V> = V extends readonly unknown[] ? (number extends V['length'] ? V[number] : V) : V
 
-/** Untyped operator map. */
-export type FieldOps = FieldOpsFor<Primitive>
+/**
+ * Operators comparing with a value `V`: `$regex` for a string, `$gt/$gte/$lt/$lte` for a
+ * number, string or Date.
+ */
+type ValueOps<V> = { $eq?: V; $ne?: V; $in?: V[]; $nin?: V[]; $exists?: boolean } &
+  (V extends string ? { $regex?: RegExp | string } : {}) &
+  (V extends number | string | Date ? { $gt?: V; $gte?: V; $lt?: V; $lte?: V } : {})
+
+/**
+ * `$size` for an array field (a tuple's `length` is a literal, so not for a fixed-length tuple),
+ * nullable or optional ones included, and for an untyped field, which may hold an array.
+ */
+type SizeOp<V> = unknown extends V
+  ? { $size?: number }
+  : number extends Extract<V, readonly unknown[]>['length']
+    ? { $size?: number }
+    : {}
+
+/**
+ * Per-field typed operator map for a field of type `V`. An array field (`E[]`, not a
+ * fixed-length tuple) compares by element, as the runtime tests containment: `$eq` / `$ne`
+ * take an `E`, `$in` / `$nin` an `E[]`, and `$size` the array's length (array and untyped
+ * fields only).
+ * - `$regex` is only available when the field (or element) type extends `string`
+ * - `$gt/$gte/$lt/$lte` are only available when it extends `number | string | Date`
+ */
+export type FieldOpsFor<V> = ValueOps<Comparand<V>> & SizeOp<V>
+
+/** Untyped operator map: an untyped field holds a primitive or a list of them, so `$size` is open too. */
+export type FieldOps = FieldOpsFor<Primitive | Primitive[]>
 
 /** A field can hold a bare primitive (implicit $eq) or an explicit operator map. */
 export type FieldValue = Primitive | FieldOps
@@ -84,11 +106,14 @@ export type FilterExpr<T = Record<string, unknown>, Nav extends Record<string, u
  * Leaf node: one or more field comparisons.
  * When `T` is typed, only known keys are allowed.
  * When untyped (default), any string key is accepted.
+ * An array field takes an element as its bare value (the array contains it), never the
+ * whole array; see {@link FieldOpsFor}. A bare value is never a list (a list is read as an
+ * operator map): compare a tuple through `$eq` / `$in`.
  * Typed `Nav` keys accept a {@link RelationPredicate}; a wide `Nav`
  * (`Record<string, unknown>`) contributes nothing.
  */
 export type ComparisonNode<T = Record<string, unknown>, Nav extends Record<string, unknown> = {}> = {
-  [K in keyof T & string]?: T[K] | FieldOpsFor<T[K]>
+  [K in keyof T & string]?: Exclude<Comparand<T[K]>, readonly unknown[]> | FieldOpsFor<T[K]>
 } & (string extends keyof Nav
   ? {}
   : { [K in keyof Nav & string]?: RelationPredicate<NavTarget<Nav[K]>> })

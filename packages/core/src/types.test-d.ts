@@ -4,6 +4,9 @@ import type {
   AggregateQuery,
   AggregateResult,
   BucketExpr,
+  ComparisonOp,
+  FieldOps,
+  FieldOpsFor,
   FilterExpr,
   NavOf,
   OwnOf,
@@ -1904,5 +1907,210 @@ describe('sum / avg take number, decimal and long fields only', () => {
     const d: decimal = '12.50'
     expectTypeOf(d).toExtend<string>()
     expectTypeOf<string>().not.toExtend<ExactNumeric>()
+  })
+})
+
+describe('array fields compare by element', () => {
+  // Why (whole block): every runtime consumer applies one rule to an array field — a filter tests
+  // its ELEMENTS (containment, MongoDB semantics). `{ tags: 'x' }` matches a row whose array
+  // contains 'x'; `{ tags: { $in: ['a', 'b'] } }` one with some element in the list. A whole-array
+  // comparand is not supported (a bare list is refused as a field value), so it must not compile.
+  interface Doc {
+    title: string
+    tags: string[]
+    labels: readonly string[]
+    scores: number[]
+    flags: boolean[]
+    seenAt: Date[]
+    aliases?: string[]
+    ids: number[] | null
+    point: [number, number]
+    matrix: number[][]
+  }
+
+  // Why: a bare value is an implicit `$eq`, which on an array field means "contains".
+  it('takes an element as the bare value, not the whole array', () => {
+    const ok: FilterExpr<Doc> = { tags: 'x', labels: 'y', scores: 3, flags: true, seenAt: new Date() }
+    expectTypeOf(ok).toExtend<FilterExpr<Doc>>()
+    const bad: FilterExpr<Doc> = {
+      // @ts-expect-error — a whole array is no comparand: the runtime tests elements
+      tags: ['x'],
+    }
+    expectTypeOf(bad).toExtend<object>()
+  })
+
+  // Why: `$eq` / `$ne` test one element ("contains" / "does not contain"); `$in` / `$nin` test the
+  // elements against a list of candidates, so the list holds elements, never lists.
+  it('$eq / $ne take an element, $in / $nin a list of elements', () => {
+    const ok: FilterExpr<Doc> = {
+      tags: { $eq: 'x', $ne: 'y', $in: ['a', 'b'], $nin: ['c'] },
+      labels: { $in: ['a'] },
+    }
+    expectTypeOf(ok).toExtend<FilterExpr<Doc>>()
+    expectTypeOf<NonNullable<FieldOpsFor<string[]>['$in']>>().toEqualTypeOf<string[]>()
+    const badEq: FilterExpr<Doc> = {
+      // @ts-expect-error — $eq compares one element, not the array
+      tags: { $eq: ['x'] },
+    }
+    const badNe: FilterExpr<Doc> = {
+      // @ts-expect-error — $ne compares one element, not the array
+      tags: { $ne: ['x'] },
+    }
+    const badIn: FilterExpr<Doc> = {
+      // @ts-expect-error — $in lists elements, not arrays
+      tags: { $in: [['a', 'b']] },
+    }
+    const badNin: FilterExpr<Doc> = {
+      // @ts-expect-error — $nin lists elements, not arrays
+      tags: { $nin: [['a']] },
+    }
+    expectTypeOf(badEq).toExtend<object>()
+    expectTypeOf(badNe).toExtend<object>()
+    expectTypeOf(badIn).toExtend<object>()
+    expectTypeOf(badNin).toExtend<object>()
+  })
+
+  // Why: a range or `$regex` on an array field matches when some element satisfies it, so the
+  // scalar rules apply to the element type: range for number / string / Date, `$regex` for string.
+  it('range and $regex follow the element type', () => {
+    const ok: FilterExpr<Doc> = {
+      scores: { $gte: 1, $lt: 10 },
+      seenAt: { $gt: new Date(0) },
+      tags: { $regex: /^a/, $gt: 'a' },
+    }
+    expectTypeOf(ok).toExtend<FilterExpr<Doc>>()
+    const badRegex: FilterExpr<Doc> = {
+      // @ts-expect-error — $regex needs string elements
+      scores: { $regex: '1' },
+    }
+    const badRangeValue: FilterExpr<Doc> = {
+      // @ts-expect-error — a number element compares with a number
+      scores: { $gt: 'x' },
+    }
+    const badRange: FilterExpr<Doc> = {
+      // @ts-expect-error — boolean elements have no order
+      flags: { $gt: true },
+    }
+    expectTypeOf(badRegex).toExtend<object>()
+    expectTypeOf(badRangeValue).toExtend<object>()
+    expectTypeOf(badRange).toExtend<object>()
+  })
+
+  // Why: `$size` compares the array's length (`{ ids: { $size: 0 } }`: an empty list), on any array
+  // field — readonly, optional and nullable ones included.
+  it('$size takes a number on an array field, optional and nullable ones too', () => {
+    const ok: FilterExpr<Doc> = {
+      tags: { $size: 0 },
+      labels: { $size: 2 },
+      aliases: { $size: 1 },
+      ids: { $size: 0, $exists: true },
+    }
+    expectTypeOf(ok).toExtend<FilterExpr<Doc>>()
+    expectTypeOf<NonNullable<FieldOpsFor<number[] | null>['$size']>>().toEqualTypeOf<number>()
+    const badValue: FilterExpr<Doc> = {
+      // @ts-expect-error — $size is a length
+      tags: { $size: '0' },
+    }
+    const badNullable: FilterExpr<Doc> = {
+      // @ts-expect-error — $size is a length on a nullable array too
+      ids: { $size: 'none' },
+    }
+    expectTypeOf(badValue).toExtend<object>()
+    expectTypeOf(badNullable).toExtend<object>()
+  })
+
+  // Why: a scalar has no length to test, and a fixed-length tuple's length is part of its type.
+  it('refuses $size on a scalar and on a tuple field', () => {
+    const badScalar: FilterExpr<Doc> = {
+      // @ts-expect-error — a string field is no array
+      title: { $size: 1 },
+    }
+    const badTuple: FilterExpr<Doc> = {
+      // @ts-expect-error — a tuple is compared as a whole, without $size
+      point: { $size: 2 },
+    }
+    expectTypeOf(badScalar).toExtend<object>()
+    expectTypeOf(badTuple).toExtend<object>()
+  })
+
+  // Why: a null comparand matches a missing or null field (or a null element), so the element of
+  // a nullable / optional array field is nullable too; a missing or null array has no elements.
+  it('a nullable or optional array field compares as a nullable element', () => {
+    const ok: FilterExpr<Doc> = {
+      ids: null,
+      aliases: { $in: ['a'], $ne: 'b' },
+    }
+    const okNull: FilterExpr<Doc> = { ids: { $in: [1, null], $eq: null } }
+    expectTypeOf(ok).toExtend<FilterExpr<Doc>>()
+    expectTypeOf(okNull).toExtend<FilterExpr<Doc>>()
+    expectTypeOf<NonNullable<FieldOpsFor<number[] | null>['$eq']>>().toEqualTypeOf<number>()
+    expectTypeOf<FieldOpsFor<number[] | null>['$eq']>().toEqualTypeOf<number | null | undefined>()
+    expectTypeOf<FieldOpsFor<string[] | undefined>['$eq']>().toEqualTypeOf<string | undefined>()
+    const badNullable: FilterExpr<Doc> = {
+      // @ts-expect-error — a whole array is no comparand on a nullable field either
+      ids: [1, 2],
+    }
+    const badOptional: FilterExpr<Doc> = {
+      // @ts-expect-error — nor on an optional one
+      aliases: { $in: [['a']] },
+    }
+    expectTypeOf(badNullable).toExtend<object>()
+    expectTypeOf(badOptional).toExtend<object>()
+  })
+
+  // Why: only a variable-length array tests containment; a fixed-length tuple (a coordinate pair)
+  // keeps comparing as a whole value — through `$eq` / `$in`, since a bare list is read as an
+  // operator map at runtime (`filterShapeProblem` rejects it).
+  it('keeps a fixed-length tuple field compared as a whole', () => {
+    const okOps: FilterExpr<Doc> = { point: { $eq: [1, 2], $in: [[0, 0]] } }
+    const bareList: FilterExpr<Doc> = {
+      // @ts-expect-error — a bare list is not a filter value
+      point: [1, 2],
+    }
+    expectTypeOf(bareList).toExtend<object>()
+    // A nested array: its element is itself a list, compared through `$eq` / `$in` only.
+    const okRow: FilterExpr<Doc> = { matrix: { $eq: [1, 2], $size: 3 } }
+    const bareRow: FilterExpr<Doc> = {
+      // @ts-expect-error — a bare list is not a filter value
+      matrix: [1, 2],
+    }
+    expectTypeOf(okRow).toExtend<FilterExpr<Doc>>()
+    expectTypeOf(bareRow).toExtend<object>()
+    expectTypeOf(okOps).toExtend<FilterExpr<Doc>>()
+    expectTypeOf<keyof FieldOpsFor<[number, number]>>().toEqualTypeOf<'$eq' | '$ne' | '$in' | '$nin' | '$exists'>()
+    expectTypeOf<FieldOpsFor<[number, number]>['$eq']>().toEqualTypeOf<[number, number] | undefined>()
+    expectTypeOf<FieldOpsFor<[number, number]>['$in']>().toEqualTypeOf<[number, number][] | undefined>()
+    const bad: FilterExpr<Doc> = {
+      // @ts-expect-error — a tuple is not compared by element
+      point: 1,
+    }
+    expectTypeOf(bad).toExtend<object>()
+  })
+
+  // Why: an untyped field may hold an array, so `$size` is open there; its values stay unchecked
+  // as before (the runtime shape check refuses a bare list).
+  it('untyped filters and FieldOps accept $size; values stay open', () => {
+    const loose: FilterExpr = { ids: { $size: 0 }, tags: 'x', any: ['a'], 'a.b': { $in: [['x']] } }
+    const ops: FieldOps = { $size: 0, $in: ['a', 1] }
+    expectTypeOf(loose).toExtend<FilterExpr>()
+    expectTypeOf(ops).toExtend<FieldOps>()
+    expectTypeOf<NonNullable<FieldOpsFor<unknown>['$size']>>().toEqualTypeOf<number>()
+    expectTypeOf<'$size'>().toExtend<ComparisonOp>()
+    expectTypeOf<'$size'>().toExtend<InsightOp>()
+  })
+
+  // Why: logical branches type their children like a top-level leaf.
+  it('types array fields by element inside $and / $or / $not', () => {
+    const ok: FilterExpr<Doc> = {
+      $and: [{ tags: 'x' }, { $or: [{ scores: { $gt: 5 } }, { $not: { ids: { $size: 0 } } }] }],
+    }
+    expectTypeOf(ok).toExtend<FilterExpr<Doc>>()
+    const bad: FilterExpr<Doc> = {
+      $not: {
+        // @ts-expect-error — a whole array is no comparand inside a branch either
+        tags: ['x'],
+      },
+    }
+    expectTypeOf(bad).toExtend<object>()
   })
 })

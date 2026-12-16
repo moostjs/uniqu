@@ -89,10 +89,32 @@ means `a = 1` AND the `$and` branch AND the `$or` branch.
 | `$nin` | Not in list | `Primitive[]` |
 | `$regex` | Regular expression match | `RegExp \| string` |
 | `$exists` | Field existence check | `boolean` |
+| `$size` | Array length (array fields only) | `number` |
 
 `Primitive` = `string | number | boolean | null | RegExp | Date`
 
 > **Note on `Date`:** `Date` is included for direct code usage (e.g. `{ createdAt: { $gt: new Date() } }`). The URL parser produces ISO strings, not `Date` instances. Adapters are responsible for converting `Date` to their native format (`.toISOString()` for SQL, native `Date` for MongoDB).
+
+#### Array fields
+
+On a field that holds an array, a filter tests the array's **elements** (containment, MongoDB semantics). The comparand is an element, never the whole array: a list as a field's value (`{ tags: ['a', 'b'] }`) is not a valid filter.
+
+```ts
+{ tags: 'urgent' }                        // tags contains 'urgent'
+{ tags: { $in: ['urgent', 'blocked'] } }  // some element is 'urgent' or 'blocked'
+{ tags: { $ne: 'archived' } }             // no element is 'archived'
+{ tags: { $nin: ['spam', 'test'] } }      // no element is 'spam' or 'test'
+{ scores: { $gte: 90 } }                  // some element is >= 90
+{ tags: { $size: 0 } }                    // tags is an empty array
+```
+
+`$size` compares the array's length. It matches only a field that holds an array, so `{ tags: { $size: 0 } }` does not match a row where `tags` is missing. For "empty or missing", combine it with `$exists`:
+
+```ts
+{ $or: [{ tags: { $exists: false } }, { tags: { $size: 0 } }] }
+```
+
+`$size` has no URL syntax in `@uniqu/url`; write it in code or JSON.
 
 ### Controls
 
@@ -545,6 +567,22 @@ const filter: FilterExpr<User> = {
 
 When typed, only keys of `T` are allowed — no arbitrary string keys. Without a generic argument, `FilterExpr` accepts any string keys with any values (untyped mode).
 
+An array field (`E[]` / `readonly E[]`, nullable or optional ones included) is typed by its element `E`, following the [array-field rule](#array-fields): operators take an `E` (`$in` / `$nin` an `E[]`) under `E`'s range and `$regex` rules, and `$size` a number. `$size` is a type error on a scalar or tuple field. A fixed-length tuple (`[number, number]`) is compared as a whole value through `$eq` / `$in` (a bare list is never a filter value), without `$size`:
+
+```ts
+interface Post {
+  tags: string[]
+  scores: number[] | null
+}
+
+const filter: FilterExpr<Post> = {
+  tags: { $in: ['news', 'tech'], $size: 2 },  // elements, and the length
+  scores: { $gt: 4 },                         // number elements
+  // tags: ['news'],                          // type error: compare an element, not the array
+  // scores: { $regex: '4' },                 // type error: number elements have no $regex
+}
+```
+
 A second generic, `Nav`, types [relational predicates](#relational-predicates-some--none). Each `Nav` key accepts `{ $some?, $none? }` whose operand is typed by the target's `__ownProps` (fields) and `__navProps` (nested predicates). Array targets (to-many) use their element type:
 
 ```ts
@@ -742,8 +780,8 @@ const insights = getInsights(query)
 |--------|-------------|
 | `Primitive` | `string \| number \| boolean \| null \| RegExp \| Date` |
 | `ComparisonOp` | Union of all `$`-prefixed operator names |
-| `FieldOpsFor<V>` | Per-field typed operator map |
-| `FieldOps` | Untyped operator map (`FieldOpsFor<Primitive>`) |
+| `FieldOpsFor<V>` | Per-field typed operator map; an array field (not a fixed-length tuple) is typed by its element and takes `$size` |
+| `FieldOps` | Untyped operator map (`FieldOpsFor<Primitive \| Primitive[]>`) |
 | `FieldValue` | `Primitive \| FieldOps` |
 | `FilterExpr<T, Nav>` | `ComparisonNode<T, Nav> \| LogicalNode<T, Nav>` |
 | `ComparisonNode<T, Nav>` | Leaf node — keys constrained to `keyof T` when typed; typed `Nav` keys accept a `RelationPredicate` |

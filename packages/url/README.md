@@ -652,8 +652,8 @@ const url = buildUrl({
 
 Accepts a `Uniquery` object and returns a URL query string (without leading `?`).
 
-All features are supported:
-- Filter expressions (comparisons, `$and`/`$or`/`$not`, `$in`/`$nin`, `$exists`, `$regex`)
+All features are supported except `$size`:
+- Filter expressions (comparisons, `$and`/`$or`/`$not`, `$in`/`$nin`, `$exists`, `$regex`). `$size` has no URL syntax, so it throws a `TypeError` (`$size on "tags" cannot be expressed in a URL`), as does any operator outside the filter format
 - Controls (`$select`, `$sort` / `$rowOrder` with `$nulls`, `$limit`, `$skip`, `$count`, `$groupBy`, `$having`, `$with`)
 - Aggregates in `$select` (`sum(amount):total`)
 - Nested `$with` sub-queries

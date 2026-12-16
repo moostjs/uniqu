@@ -65,6 +65,15 @@ describe('buildUrl', () => {
     expect(buildUrl({ filter: { deletedAt: { $exists: false } } })).toBe('$!exists=deletedAt')
   })
 
+  it('refuses an operator with no URL syntax ($size, or one outside the filter format)', () => {
+    expect(() => buildUrl({ filter: { tags: { $size: 0 } } })).toThrow(
+      '$size on "tags" cannot be expressed in a URL',
+    )
+    expect(() => buildUrl({ filter: { name: { $like: 'a%' } } })).toThrow(
+      '$like on "name" cannot be expressed in a URL',
+    )
+  })
+
   it('$or logical', () => {
     const url = buildUrl({ filter: { $or: [{ age: { $gt: 25 } }, { status: 'VIP' }] } })
     expect(url).toBe('age>25^status=VIP')
