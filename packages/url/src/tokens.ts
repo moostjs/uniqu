@@ -93,13 +93,12 @@ export const tokens: TokenDef[] = [
   // $keyword (reserved control keys, supports $exists and $!exists)
   { r: /^\$!?[A-Za-z0-9_]+/u, type: 'keyword', first: /\$/u },
 
-  // unquoted multi-word string (e.g. `name=John Doe`). The `{` / `}` list
-  // delimiters are excluded from both runs so this greedy rule stops at a list
-  // boundary instead of swallowing it: without this, a quoted item containing a
-  // space inside a `{…}` list (e.g. `city{'New York'}`) gets eaten whole and the
-  // braces never tokenize. Quotes stay allowed so unquoted apostrophes (`O'Brien`)
-  // still lex as free text.
-  { r: /^(?:[^&^){}\s=><!]+(?:\s|\+)+[^&^){}=><!]*)+/u, type: 'string', first: /[^&^){}\s=><!]/u },
+  // unquoted multi-word string (e.g. `name=John Doe`). The list delimiters
+  // `{`, `}` and `,` are excluded from both runs so this greedy rule stops at an
+  // item or list boundary instead of swallowing it (`city{Paris,'New York'}`):
+  // a value holding a comma must be quoted. Quotes stay allowed so unquoted
+  // apostrophes (`O'Brien`) still lex as free text.
+  { r: /^(?:[^&^){}\s=><!,]+(?:\s|\+)+[^&^){}=><!,]*)+/u, type: 'string', first: /[^&^){}\s=><!,]/u },
 
   // bare local date-time `YYYY-MM-DDTHH:MM[:SS]` (an `'hour'` bucket label):
   // a string. `:` has no meaning in the filter grammar, so this is unambiguous;

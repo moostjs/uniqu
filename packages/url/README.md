@@ -67,7 +67,7 @@ role{}                    → { role: { $in: [] } }     (matches nothing)
 role!{}                   → { role: { $nin: [] } }    (excludes nothing)
 ```
 
-An empty list is kept as written, never rewritten to "no constraint": `!(role{})` matches every row, and `role{}&role{a}` stays two `$and` members. `{,}`, `{a,}` and `{,a}` are still a `SyntaxError`. Up to 0.1.12 `role{}` (which `buildUrl` emits for an empty `$in`) threw on parse.
+An empty list is kept as written, never rewritten to "no constraint": `!(role{})` matches every row, and `role{}&role{a}` stays two `$and` members. `{,}`, `{a,}` and `{,a}` are still a `SyntaxError`.
 
 ### Between
 
@@ -97,6 +97,8 @@ $!exists=deletedAt        → { deletedAt: { $exists: false } }
 !(status=DELETED^status=ARCHIVED)
 → { $not: { $or: [{ status: 'DELETED' }, { status: 'ARCHIVED' }] } }
 ```
+
+Groups nest at most 100 levels deep (`SyntaxError` beyond).
 
 `$not` can be combined with other operators via `&` and `^`:
 
@@ -173,7 +175,7 @@ age>=18&age<=30  → { age: { $gte: 18, $lte: 30 } }
 | Bare local date-time | `string` | `hour=2026-03-29T14:00`, `at>=2026-03-29T14:00:30` |
 | `/pattern/flags` | `string` | `name~=/^Jo/i` |
 
-A bare value is a number, boolean or `null` only when the whole word is one (`nullable`, `1.5.3`, `5-3` and `2026-01-01` are strings). There is no exponent form: `1e5` is the string `'1e5'`. A leading `-` is a negative number (`a>-5`); a value starting or ending with `-` (`-x`, `x-`) and a hyphenated field name are a `SyntaxError` — quote the value (`'-x'`). There is no date type: a bare date is the string `'2026-01-01'`, and a bare `YYYY-MM-DDTHH:MM[:SS]` (an `'hour'` bucket label) the string `'2026-03-29T14:00'`. Any other value with `:` (`Z`, fractions, offsets: `'2026-03-29T14:00:00.000Z'`) must be quoted.
+A bare value is a number, boolean or `null` only when the whole word is one (`nullable`, `1.5.3`, `5-3` and `2026-01-01` are strings). There is no exponent form: `1e5` is the string `'1e5'`. A leading `-` is a negative number (`a>-5`); a value starting or ending with `-` (`-x`, `x-`) and a hyphenated field name are a `SyntaxError` — quote the value (`'-x'`). There is no date type: a bare date is the string `'2026-01-01'`, and a bare `YYYY-MM-DDTHH:MM[:SS]` (an `'hour'` bucket label) the string `'2026-03-29T14:00'`. Any other value with `:` (`Z`, fractions, offsets: `'2026-03-29T14:00:00.000Z'`) must be quoted. An unquoted value may hold spaces (`name=John Doe`, `city{New York,Rome}`), but a comma always ends it: quote a value with a comma (`title='Hello, world'`).
 
 A bare number becomes a JS number only when the number holds it exactly; otherwise it stays its text, so a 64-bit id or an exact decimal reaches the server with every digit:
 
@@ -457,7 +459,7 @@ controls.$with = [
 ]
 ```
 
-Each relation is a full `Uniquery` sub-query with its own `filter`, `controls`, and `insights`. All controls are supported inside parens: `$sort`, `$limit`, `$skip`, `$select`, `$count`, and nested `$with`.
+Each relation is a full `Uniquery` sub-query with its own `filter`, `controls`, and `insights`. All controls are supported inside parens: `$sort`, `$limit`, `$skip`, `$select`, `$count`, and nested `$with`. The body must be closed and end the relation: `posts(status=active` and `posts(a=1)x` are a `SyntaxError`.
 
 #### Nested Relations
 

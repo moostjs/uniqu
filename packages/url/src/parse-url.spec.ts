@@ -1413,6 +1413,42 @@ describe('parseUrl – relational predicates', () => {
   })
 })
 
+describe('parseUrl – $with body', () => {
+  it('a body without its closing paren, or with text after it, is a SyntaxError', () => {
+    for (const qs of ['$with=posts(', '$with=posts(status=active', '$with=posts($limit=5&$with=tags(a=1)', '$with=posts(a=1)x']) {
+      expect(() => parseUrl(qs), qs).toThrow(/Malformed \$with relation "posts/)
+    }
+    expect(() => parseUrl("$with=posts(a='(')")).not.toThrow()
+    expect(parseUrl('$with=posts()').controls.$with).toEqual([{ name: 'posts', filter: {}, controls: {} }])
+  })
+})
+
+describe('parseUrl – group nesting cap', () => {
+  it('caps nested groups with a SyntaxError', () => {
+    for (const open of ['(', '!(']) {
+      const nest = (n: number) => open.repeat(n) + 'a=1' + ')'.repeat(n)
+      expect(() => parseUrl(nest(100))).not.toThrow()
+      expect(() => parseUrl(nest(101))).toThrow(/nested deeper than 100/)
+      expect(() => parseUrl(nest(5000))).toThrow(SyntaxError)
+    }
+  })
+
+  it('counts nesting, not groups', () => {
+    const many = Array.from({ length: 300 }, (_, i) => `(a=${i})`).join('^')
+    expect((parseUrl(many).filter as { $or: unknown[] }).$or).toHaveLength(300)
+  })
+})
+
+describe('parseUrl – a comma in an unquoted value', () => {
+  it('ends the value, so a value with a comma must be quoted', () => {
+    expect(parseUrl('city{Paris,New York,Rome}').filter).toEqual({ city: { $in: ['Paris', 'New York', 'Rome'] } })
+    expect(parseUrl('city!{Paris,New York}').filter).toEqual({ city: { $nin: ['Paris', 'New York'] } })
+    expect(() => parseUrl('title=Hello, world')).toThrow(SyntaxError)
+    expect(() => parseUrl('title=Hello,world')).toThrow(SyntaxError)
+    expect(parseUrl("title='Hello, world'").filter).toEqual({ title: 'Hello, world' })
+  })
+})
+
 describe('parseUrl – empty IN / NOT IN lists', () => {
   it('parses code{} as an empty $in and code!{} as an empty $nin', () => {
     expect(parseUrl('code{}').filter).toEqual({ code: { $in: [] } })

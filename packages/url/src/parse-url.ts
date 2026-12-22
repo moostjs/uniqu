@@ -424,7 +424,9 @@ function parseWithSegment(seg: string): WithRelation | null {
   const name = seg.slice(0, parenIdx)
   if (!name) return null
 
-  // Strip surrounding parens
+  if (findCloseParen(seg, parenIdx, true) !== seg.length - 1) {
+    throw new SyntaxError(`Malformed $with relation "${seg}": expected one closed body, ${name}( … )`)
+  }
   const inner = seg.slice(parenIdx + 1, -1)
   if (!inner) return { name, filter: {}, controls: {} }
 

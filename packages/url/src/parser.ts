@@ -26,10 +26,15 @@ const opMap: Partial<Record<TokenType, ComparisonOp>> = {
  */
 const MAX_RELATION_DEPTH = 32
 
+/** Hard cap on `(` / `!(` group nesting in a URL filter, for the same reason. */
+const MAX_GROUP_DEPTH = 100
+
 export class Parser {
   private i = 0
   /** Current relational predicate nesting depth (bounded by `MAX_RELATION_DEPTH`). */
   private relDepth = 0
+  /** Current `(` / `!(` nesting depth (bounded by `MAX_GROUP_DEPTH`). */
+  private groupDepth = 0
 
   constructor(private readonly t: Token[]) {}
 
@@ -106,18 +111,11 @@ export class Parser {
     /* NOT group  !(expr) */
     if (this.peek()?.type === 'bang' && this.peek(1)?.type === 'lparen') {
       this.consume('bang')
-      this.consume('lparen')
-      const inside = this.parseDisjunction()
-      this.consume('rparen')
-      return { $not: inside }
+      return { $not: this.parseGroup() }
     }
 
     /* group */
-    if (this.match('lparen')) {
-      const inside = this.parseDisjunction()
-      this.consume('rparen')
-      return inside
-    }
+    if (this.peek()?.type === 'lparen') return this.parseGroup()
 
     /* BETWEEN: literal (<|<=) path (<|<=) literal */
     if (
@@ -211,6 +209,19 @@ export class Parser {
     return op === '$eq'
       ? { [field]: lit }
       : { [field]: { [op]: lit } }
+  }
+
+  /** `(<expr>)` */
+  private parseGroup(): FilterExpr {
+    const open = this.consume('lparen')
+    // No reset on a throw: the parser is discarded then.
+    if (++this.groupDepth > MAX_GROUP_DEPTH) {
+      throw new SyntaxError(`Groups nested deeper than ${MAX_GROUP_DEPTH} levels at pos ${open.pos}`)
+    }
+    const inside = this.parseDisjunction()
+    this.groupDepth--
+    this.consume('rparen')
+    return inside
   }
 
   /**

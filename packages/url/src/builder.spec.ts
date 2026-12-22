@@ -1864,3 +1864,22 @@ describe('buildUrl – two-level aggregates ($from)', () => {
     )
   })
 })
+
+describe('buildUrl – lists mixing bare words and values with spaces', () => {
+  it('round-trips $in and $nin whatever the item order', () => {
+    const lists = [
+      ['Paris', 'New York'],
+      ['New York', 'Paris'],
+      ['Paris', 'New York', 'Rome'],
+      ['open', "it's ok"],
+      ['a,b', 'c', 'd e, f'],
+    ]
+    for (const list of lists) {
+      for (const op of ['$in', '$nin'] as const) {
+        const query: Uniquery = { filter: { f: { [op]: list } }, controls: {} }
+        expect(roundTrip(query).filter).toEqual(query.filter)
+        expect(roundTripViaUrl(query).filter).toEqual(query.filter)
+      }
+    }
+  })
+})

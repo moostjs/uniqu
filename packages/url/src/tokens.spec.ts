@@ -101,6 +101,22 @@ describe('Lexer – bare words with hyphens and literal prefixes', () => {
   })
 })
 
+describe('Lexer – a comma ends an unquoted value', () => {
+  const kinds = (s: string) => lex(s).map((t) => `${t.type}:${t.value}`)
+
+  it('splits a list whose items hold spaces', () => {
+    expect(kinds('f{Paris,New York,Rome}')).toEqual([
+      'word:f', 'lbrace:{', 'word:Paris', 'comma:,', 'string:New York', 'comma:,', 'word:Rome', 'rbrace:}',
+    ])
+    expect(kinds("f{Paris,'New York'}")).toEqual([
+      'word:f', 'lbrace:{', 'word:Paris', 'comma:,', "string:'New York'", 'rbrace:}',
+    ])
+    expect(kinds('f{New York,Paris}')).toEqual([
+      'word:f', 'lbrace:{', 'string:New York', 'comma:,', 'word:Paris', 'rbrace:}',
+    ])
+  })
+})
+
 describe('Lexer – first-char candidate table', () => {
   // Reference: try every definition, in order, on the remaining input.
   function lexFullScan(input: string): Token[] {
