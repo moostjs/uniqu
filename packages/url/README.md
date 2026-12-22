@@ -217,7 +217,7 @@ Control keywords start with `$` and are separated from filter expressions:
 | `$from` | — | `$from=($groupBy=userId&$select=count(*):n)` | `{ $from: { $groupBy: ['userId'], $select: [...] } }` (two-level aggregate) |
 | `$<custom>` | — | `$search=term` | `{ $search: 'term' }` |
 
-Prefix a field with `-` in `$select` to exclude it. When any exclusion is present, `$select` produces an object (`{ name: 1, password: 0 }`); otherwise it produces an array (`['name', 'email']`). Prefix with `-` in `$order` for descending sort.
+Prefix a field with `-` in `$select` to exclude it. When any exclusion is present, `$select` produces an object (`{ name: 1, password: 0 }`); otherwise it produces an array (`['name', 'email']`). Several `$select` parameters add up; a list in one and exclusions in another are a `SyntaxError`. An empty `$select=` is ignored. Prefix with `-` in `$order` for descending sort.
 
 ### NULL placement in `$sort`
 
@@ -495,7 +495,7 @@ controls.$with = [
 ]
 ```
 
-Inside each level of parens, `&` separates parameters and `,` separates sibling relations within `$with=`. The parser handles balanced parentheses correctly across nesting levels.
+Inside each level of parens, `&` separates parameters and `,` separates sibling relations within `$with=`. The parser handles balanced parentheses correctly across nesting levels. Relations nest at most 32 levels deep (`SyntaxError` beyond).
 
 #### Combined Example
 

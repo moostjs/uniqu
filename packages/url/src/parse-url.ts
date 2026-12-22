@@ -22,7 +22,7 @@ import type {
   Uniquery,
 } from '@uniqu/core'
 import { lex } from './tokens'
-import { Parser, unescapeString } from './parser'
+import { MAX_RELATION_DEPTH, Parser, checkFieldName, unescapeString } from './parser'
 
 /** Result of parsing a URL query string. Narrows optional fields to required (always produced by the parser). */
 export interface UrlQuery extends Uniquery {
@@ -43,29 +43,30 @@ export interface UrlQuery extends Uniquery {
  * @param raw - Raw query string without the leading "?"
  */
 export function parseUrl(raw: string): UrlQuery {
-  return parseQuery(raw, false)
+  return parseQuery(raw, 0)
 }
 
 /**
- * `nested`: `raw` is a `$with` relation body, already decoded once with its
+ * `depth`: how many `$with` relation bodies `raw` is inside of. Above 0 it is
+ * such a body, already decoded once with its
  * `$with=…` segment. A body segment that is not valid percent-encoding at this
  * second decode (e.g. a hand-written `name='50%25'`, now `name='50%'`) is kept
  * as is rather than rejected: such input used to throw, so no query that
  * parsed before changes.
  */
-function parseQuery(raw: string, nested: boolean): UrlQuery {
+function parseQuery(raw: string, depth: number): UrlQuery {
   const parts = splitUrlSegments(raw)
 
   const controlParts: string[] = []
   const exprParts: string[] = []
 
   for (const _p of parts) {
-    const p = nested ? decodeLenient(_p) : decodeURIComponent(_p)
+    const p = depth > 0 ? decodeLenient(_p) : decodeURIComponent(_p)
     if (isControlPart(p)) controlParts.push(p)
     else if (p.length) exprParts.push(p)
   }
 
-  const controls = handleControls(controlParts, nested)
+  const controls = handleControls(controlParts, depth)
 
   const filter: FilterExpr = exprParts.length ? parseFilterExpr(exprParts.join('&')) : {}
 
@@ -414,8 +415,8 @@ function parseFromBody(value: string): UniqueryControls {
   return handleControls(parts)
 }
 
-/** Parse a single `$with` segment like `posts` or `posts($sort=-createdAt&status=active)`. */
-function parseWithSegment(seg: string): WithRelation | null {
+/** Parse a single `$with` segment of a query at `depth`, like `posts` or `posts($sort=-createdAt&status=active)`. */
+function parseWithSegment(seg: string, depth: number): WithRelation | null {
   if (!seg) return null
 
   const parenIdx = seg.indexOf('(')
@@ -424,6 +425,10 @@ function parseWithSegment(seg: string): WithRelation | null {
   const name = seg.slice(0, parenIdx)
   if (!name) return null
 
+  // Each level scans its whole body again: unbounded nesting is quadratic
+  if (depth >= MAX_RELATION_DEPTH) {
+    throw new SyntaxError(`$with nested deeper than ${MAX_RELATION_DEPTH} levels`)
+  }
   if (findCloseParen(seg, parenIdx, true) !== seg.length - 1) {
     throw new SyntaxError(`Malformed $with relation "${seg}": expected one closed body, ${name}( … )`)
   }
@@ -431,7 +436,7 @@ function parseWithSegment(seg: string): WithRelation | null {
   if (!inner) return { name, filter: {}, controls: {} }
 
   // Recursively parse the sub-query inside parens
-  const sub = parseQuery(inner, true)
+  const sub = parseQuery(inner, depth + 1)
   const rel: WithRelation = {
     name,
     filter: sub.filter,
@@ -456,8 +461,8 @@ function setNulls(controls: UniqueryControls, key: string, item: string, field: 
   nulls[field] = placement
 }
 
-/** `nested`: the controls of a `$with` relation body, where `$from` is not valid. */
-function handleControls(parts: string[], nested = false): UniqueryControls {
+/** `depth` above 0: the controls of a `$with` relation body, where `$from` is not valid. */
+function handleControls(parts: string[], depth = 0): UniqueryControls {
   const controls = {} as UniqueryControls
 
   for (const raw of parts) {
@@ -467,7 +472,7 @@ function handleControls(parts: string[], nested = false): UniqueryControls {
 
     switch (key) {
       case '$from': {
-        if (nested) {
+        if (depth > 0) {
           throw new SyntaxError('$from is only valid at the top level of a query, not inside a $with relation')
         }
         if (controls.$from !== undefined) {
@@ -483,7 +488,7 @@ function handleControls(parts: string[], nested = false): UniqueryControls {
         const seen = new Set<string>()
         for (const r of controls.$with) seen.add(typeof r === 'string' ? r : r.name)
         for (const seg of splitTopLevel(value, ',')) {
-          const rel = parseWithSegment(seg)
+          const rel = parseWithSegment(seg, depth)
           if (!rel || seen.has(rel.name)) continue
           seen.add(rel.name)
           controls.$with.push(rel)
@@ -494,6 +499,8 @@ function handleControls(parts: string[], nested = false): UniqueryControls {
       case '$select': {
         // Top-level, quote-aware split: a bucket's argument list and quoted zone stay whole
         const items = splitTopLevel(value, ',')
+        // `$select=` names nothing: as if it were not there
+        if (!items.some(Boolean)) break
         // Quick scan: determine form (array vs object)
         let hasExclusion = false
         let hasComputed = false
@@ -503,7 +510,12 @@ function handleControls(parts: string[], nested = false): UniqueryControls {
           else if (/^\w+\(/.test(f)) hasComputed = true
         }
 
-        if (hasComputed || !hasExclusion) {
+        const isList = hasComputed || !hasExclusion
+        // A flag set on a list would be a property of the array: `-3000000` its length.
+        if (controls.$select !== undefined && Array.isArray(controls.$select) !== isList) {
+          throw new SyntaxError('$select either lists fields or excludes some (-field), not both')
+        }
+        if (isList) {
           const arr: (string | AggregateExpr | BucketExpr | AggregateOfExpr | SelectArithExpr)[] = Array.isArray(controls.$select)
             ? controls.$select
             : []
@@ -525,8 +537,8 @@ function handleControls(parts: string[], nested = false): UniqueryControls {
           const obj: Record<string, 0 | 1> = (controls.$select as Record<string, 0 | 1>) ?? {}
           for (const f of items) {
             if (!f) continue
-            if (f.startsWith('-')) obj[f.slice(1)] = 0
-            else obj[f] = 1
+            if (f.startsWith('-')) obj[checkFieldName(f.slice(1))] = 0
+            else obj[checkFieldName(f)] = 1
           }
           controls.$select = obj
         }
@@ -545,7 +557,7 @@ function handleControls(parts: string[], nested = false): UniqueryControls {
           const colon = hasNulls ? item.lastIndexOf(':') : -1
           const f = colon === -1 ? item : item.slice(0, colon)
           const desc = f.charCodeAt(0) === 45 /* - */
-          const field = desc ? f.slice(1) : f
+          const field = checkFieldName(desc ? f.slice(1) : f)
           order[field] = desc ? -1 : 1
           if (colon !== -1) setNulls(controls, key, item, field, item.slice(colon + 1))
         }

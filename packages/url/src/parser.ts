@@ -24,7 +24,7 @@ const opMap: Partial<Record<TokenType, ComparisonOp>> = {
  * bound for the recursive parser and filter walkers, far above any
  * consumer's own nesting limit.
  */
-const MAX_RELATION_DEPTH = 32
+export const MAX_RELATION_DEPTH = 32
 
 /** Hard cap on `(` / `!(` group nesting in a URL filter, for the same reason. */
 const MAX_GROUP_DEPTH = 100
@@ -127,7 +127,7 @@ export class Parser {
       if (firstOp !== 'op-lt' && firstOp !== 'op-lte') {
         this.i -= 2
       } else {
-        const field = this.consume('word').value
+        const field = checkFieldName(this.consume('word').value)
         const secondOpTok = this.consume()
         if (
           secondOpTok.type !== 'op-lt' &&
@@ -158,9 +158,9 @@ export class Parser {
         this.consume('keyword')
         this.consume('op-eq')
         const fields: string[] = []
-        fields.push(this.consume('word').value)
+        fields.push(checkFieldName(this.consume('word').value))
         while (this.match('comma'))
-          fields.push(this.consume('word').value)
+          fields.push(checkFieldName(this.consume('word').value))
         return buildExists(fields, kwTok.value === '$exists')
       }
     }
@@ -170,7 +170,7 @@ export class Parser {
       (this.peek().type === 'word' && this.peek(1)?.type === 'lbrace') ||
       (this.peek(1)?.type === 'bang' && this.peek(2)?.type === 'lbrace')
     ) {
-      const field = this.consume('word').value
+      const field = checkFieldName(this.consume('word').value)
       let negate = false
       if (this.match('bang')) negate = true
       this.consume('lbrace')
@@ -190,6 +190,7 @@ export class Parser {
 
     /* comparison   path op lit */
     const fieldTok = this.consume('word')
+    checkFieldName(fieldTok.value)
     const opTok = this.consume() as Token
 
     /* relational predicate   path = $some( [expr] )  |  path = $none( [expr] ) */
@@ -276,6 +277,12 @@ export class Parser {
   }
 }
 
+/** `name`, unless setting it on a filter or control object would set the object's prototype and lose the clause. */
+export function checkFieldName(name: string): string {
+  if (name === '__proto__') throw new SyntaxError('"__proto__" is not a field name')
+  return name
+}
+
 /** Body of a single-quoted literal `'…'`: the quotes stripped and `\\x` escapes unescaped. */
 export function unescapeString(str: string): string {
   // Bare multi-word / hyphenated strings carry neither quotes nor escapes.
@@ -298,7 +305,7 @@ function mergeConjunction(nodes: FilterExpr[]): FilterExpr | null {
       continue
     }
     for (const [key, val] of Object.entries(node)) {
-      if (key in currentMerge) {
+      if (Object.hasOwn(currentMerge, key)) {
         const currentVal = currentMerge[key]
         const currentOps = isPrimitive(currentVal)
           ? ['$eq']

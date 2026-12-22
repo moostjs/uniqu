@@ -2013,3 +2013,87 @@ describe('parseUrl – review follow-ups', () => {
     )
   })
 })
+
+// WHY: a flag set on a field list is a property of the array. A numeric name
+// stretched it to that length: a few bytes kept the process busy for seconds.
+describe('parseUrl – $select is a list or a set of exclusions', () => {
+  it('over several $select parameters too', () => {
+    expect(parseUrl('$select=a&$select=b,c').controls.$select).toEqual(['a', 'b', 'c'])
+    expect(parseUrl('$select=-a&$select=-3000000000').controls.$select).toEqual({
+      a: 0,
+      3000000000: 0,
+    })
+    for (const mixed of ['$select=a&$select=-b', '$select=-b&$select=a', '$select=count(*):n&$select=-b']) {
+      expect(() => parseUrl(mixed), mixed).toThrow('$select either lists fields or excludes some (-field), not both')
+    }
+  })
+
+  it('a numeric name after a list is refused at once', () => {
+    const start = performance.now()
+    for (const name of ['0', 'length', '4000000000', '30000000']) {
+      expect(() => parseUrl(`$select=a&$select=-${name}`), name).toThrow(SyntaxError)
+    }
+    expect(performance.now() - start).toBeLessThan(200)
+  })
+})
+
+// WHY: names every object inherits were taken for conditions already there, and
+// setting `__proto__` stores nothing: the clause was lost without a word.
+describe('parseUrl – names inherited from Object', () => {
+  it('constructor and toString are ordinary field names', () => {
+    expect(parseUrl('constructor=5&toString>1&a=1').filter).toEqual({
+      constructor: 5,
+      toString: { $gt: 1 },
+      a: 1,
+    })
+    expect(parseUrl('constructor>1&constructor<5').filter).toEqual({
+      constructor: { $gt: 1, $lt: 5 },
+    })
+  })
+
+  it('__proto__ is refused', () => {
+    for (const q of [
+      '__proto__=5&a=1',
+      '__proto__{1,2}',
+      '1<__proto__<5',
+      '$exists=__proto__',
+      '__proto__=$some(a=1)',
+      '$sort=-__proto__',
+      '$select=-__proto__',
+      '%5F_proto__=5',
+    ]) {
+      expect(() => parseUrl(q), q).toThrow('"__proto__" is not a field name')
+    }
+  })
+})
+
+// WHY: an empty list reads as "every column" further down, where a caller took
+// the parameter for a projection.
+describe('parseUrl – empty $select', () => {
+  it('is as if absent', () => {
+    for (const q of ['$select=', '$select', '$select=,', '$with=a($select=)']) {
+      const { controls } = parseUrl(`x=1&${q}`)
+      expect(controls.$select, q).toBeUndefined()
+    }
+    expect(parseUrl('$select=&$select=a').controls.$select).toEqual(['a'])
+    expect(parseUrl('$select=a&$select=').controls.$select).toEqual(['a'])
+  })
+})
+
+// WHY: every level scans its body again, so a few KB of nesting took seconds.
+describe('parseUrl – $with nesting', () => {
+  const nest = (levels: number) => `${'$with=a('.repeat(levels)}x=1${')'.repeat(levels)}`
+
+  it('is accepted up to 32 levels', () => {
+    let level = parseUrl(nest(32))
+    for (let i = 0; i < 32; i++) level = level.controls.$with![0] as typeof level
+    expect(level.filter).toEqual({ x: 1 })
+  })
+
+  it('is refused beyond, at once', () => {
+    const start = performance.now()
+    expect(() => parseUrl(nest(33))).toThrow('$with nested deeper than 32 levels')
+    expect(() => parseUrl(nest(4000))).toThrow('$with nested deeper than 32 levels')
+    expect(performance.now() - start).toBeLessThan(200)
+  })
+})
