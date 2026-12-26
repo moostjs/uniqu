@@ -650,18 +650,13 @@ describe('checkTimeZone', () => {
     expect(checkTimeZone('Europe/Berlin')).toEqual({ ok: true, tz: 'Europe/Berlin' })
   })
 
-  it('accepts current IANA spellings of renamed zones and rejects the old ones', () => {
+  it('gives the current IANA spelling of a renamed zone, also for the old one that browsers report', () => {
     expect(canonicalZone('asia/kolkata')).toBe('Asia/Kolkata')
     expect(canonicalZone('Europe/Kyiv')).toBe('Europe/Kyiv')
     expect(canonicalZone('Asia/Ho_Chi_Minh')).toBe('Asia/Ho_Chi_Minh')
-    expect(checkTimeZone('Asia/Calcutta')).toEqual({
-      ok: false,
-      message: 'Time zone "Asia/Calcutta" is an alias — use "Asia/Kolkata"',
-    })
-    expect(checkTimeZone('europe/kiev')).toEqual({
-      ok: false,
-      message: 'Time zone "europe/kiev" is an alias — use "Europe/Kyiv"',
-    })
+    expect(canonicalZone('Asia/Calcutta')).toBe('Asia/Kolkata')
+    expect(canonicalZone('europe/kiev')).toBe('Europe/Kyiv')
+    expect(canonicalZone('America/Buenos_Aires')).toBe('America/Argentina/Buenos_Aires')
   })
 
   it('accepts fixed-offset Etc/GMT±N zones', () => {
@@ -670,22 +665,9 @@ describe('checkTimeZone', () => {
     expect(bucketLabel(at('2026-06-15T04:59:59Z'), 'day', 'Etc/GMT+5')).toBe('2026-06-14')
   })
 
-  it('rejects aliases with a hint naming the canonical zone', () => {
-    expect(checkTimeZone('US/Eastern')).toEqual({
-      ok: false,
-      message: 'Time zone "US/Eastern" is an alias — use "America/New_York"',
-    })
-    expect(checkTimeZone('Etc/UTC')).toEqual({ ok: false, message: 'Time zone "Etc/UTC" is an alias — use "UTC"' })
-    expect(checkTimeZone('GMT')).toEqual({ ok: false, message: 'Time zone "GMT" is an alias — use "UTC"' })
-    expect(canonicalZone('US/Eastern')).toBeUndefined()
-  })
-
-  it('rejects abbreviations', () => {
-    for (const tz of ['CET', 'EST', 'PST8PDT']) {
-      const res = checkTimeZone(tz)
-      expect(res.ok, tz).toBe(false)
-      expect(!res.ok && res.message, tz).toMatch(new RegExp(`^(Time zone "${tz}" is an alias|Unknown time zone "${tz}")`))
-    }
+  it('gives the canonical zone of an alias', () => {
+    expect(canonicalZone('US/Eastern')).toBe('America/New_York')
+    for (const tz of ['Etc/UTC', 'etc/utc', 'GMT']) expect(canonicalZone(tz), tz).toBe('UTC')
   })
 
   it('rejects unknown names and offsets', () => {
@@ -720,18 +702,13 @@ describe('checkTimeZone', () => {
     expect(checkTimeZone(1)).toEqual({ ok: false, message: 'Time zone must be a string' })
   })
 
-  it('every listed runtime zone is accepted as-is or rejected as a renamed alias whose hint is accepted', () => {
+  it('every zone that the runtime lists is accepted, under a name that stays the same', () => {
     for (const tz of Intl.supportedValuesOf('timeZone')) {
-      const res = checkTimeZone(tz)
-      if (res.ok) {
-        expect(res.tz).toBe(tz)
-        expect(TIME_ZONE_NAME_RE.test(res.tz)).toBe(true)
-        expect(typeof bucketLabel(at('2026-06-15T12:00:00Z'), 'day', res.tz)).toBe('string')
-      } else {
-        const hint = /use "([^"]+)"$/.exec(res.message)?.[1]
-        expect(hint, tz).toBeDefined()
-        expect(canonicalZone(hint!), tz).toBe(hint)
-      }
+      const name = canonicalZone(tz)!
+      expect(canonicalZone(name), tz).toBe(name)
+      expect(TIME_ZONE_NAME_RE.test(name)).toBe(true)
+      const noon = at('2026-06-15T12:00:00Z')
+      expect(bucketLabel(noon, 'hour', name), tz).toBe(bucketLabel(noon, 'hour', tz))
     }
   })
 })

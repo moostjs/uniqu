@@ -629,9 +629,8 @@ export const TIME_ZONE_NAME_RE = /^[A-Za-z0-9_+\-/]{1,64}$/
 
 /**
  * IANA renames that ICU/CLDR (and so V8's `Intl.supportedValuesOf`) still lists
- * under the old spelling. The current IANA spelling is accepted; the old one is
- * rejected as an alias. Keeps the accepted set identical on runtimes that list
- * either spelling.
+ * under the old spelling; browsers report it as the zone of their user. Both are
+ * accepted, and the current one is what a query gets, on every runtime.
  */
 const IANA_RENAMES: Record<string, string> = {
   'Africa/Asmera': 'Africa/Asmara',
@@ -698,8 +697,8 @@ export type TimeZoneCheck = { ok: true; tz: string } | { ok: false; message: str
  * 3. Otherwise it is looked up case-insensitively in the runtime's
  *    `Intl.supportedValuesOf('timeZone')` (overlaid with current IANA spellings
  *    of renamed zones and the `Etc/GMT±N` zones) and the listed spelling is returned.
- * 4. Aliases (`US/Eastern`, `Asia/Calcutta`, `Etc/UTC`, `CET`) are rejected with a
- *    hint naming the canonical zone; offsets and unknown names are rejected.
+ * 4. Another name of such a zone (`Asia/Calcutta`, `US/Eastern`, `Etc/UTC`) gives
+ *    that zone (`Asia/Kolkata`); offsets and unknown names are rejected.
  */
 export function checkTimeZone(tz: unknown): TimeZoneCheck {
   if (typeof tz !== 'string') return { ok: false, message: 'Time zone must be a string' }
@@ -710,16 +709,12 @@ export function checkTimeZone(tz: unknown): TimeZoneCheck {
   if (lower === 'utc') return { ok: true, tz: 'UTC' }
   const listed = acceptedZones().get(lower)
   if (listed) return { ok: true, tz: listed }
-  // Not accepted: an alias (hint its canonical name) or unknown.
-  let canonical: string | undefined
   try {
     const resolved = createFormatter(tz).resolvedOptions().timeZone
-    canonical = IANA_RENAMES[resolved] ?? resolved
+    const canonical = IANA_RENAMES[resolved] ?? resolved
+    if (canonical === 'UTC' || acceptedZones().has(canonical.toLowerCase())) return { ok: true, tz: canonical }
   } catch {
     // unknown to the runtime
-  }
-  if (canonical && canonical.toLowerCase() !== lower && (canonical === 'UTC' || acceptedZones().has(canonical.toLowerCase()))) {
-    return { ok: false, message: `Time zone "${tz}" is an alias — use "${canonical}"` }
   }
   return { ok: false, message: `Unknown time zone "${tz}"` }
 }

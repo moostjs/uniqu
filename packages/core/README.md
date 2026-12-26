@@ -362,7 +362,7 @@ const query: Uniquery = {
 |-------|--------|---------|
 | `$bucket` | `'hour' \| 'day' \| 'week' \| 'month' \| 'quarter' \| 'year'` | — |
 | `$field` | timestamp field (epoch ms) | — |
-| `$tz` | canonical IANA zone (`'Europe/Berlin'`, `'Asia/Kolkata'`) | `'UTC'` |
+| `$tz` | IANA zone (`'Europe/Berlin'`, `'Asia/Kolkata'`). Old names that browsers report, such as `'Asia/Calcutta'`, work too | `'UTC'` |
 | `$weekStart` | `'mon'` … `'sun'` — only with `$bucket: 'week'` | `'mon'` (ISO 8601) |
 | `$as` | alias; required when `$field` contains `.` | `${unit}_${field}` |
 

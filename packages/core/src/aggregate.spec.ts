@@ -210,7 +210,6 @@ describe('resolveBuckets — one bucket', () => {
 
   it('rejects bad time zones with the checkTimeZone message', () => {
     expect(fail({ $tz: 'Mars/Olympus' })).toBe('Unknown time zone "Mars/Olympus"')
-    expect(fail({ $tz: 'US/Eastern' })).toBe('Time zone "US/Eastern" is an alias — use "America/New_York"')
     expect(fail({ $tz: 5 as never })).toBe('Time zone must be a string')
   })
 
@@ -275,14 +274,14 @@ describe('resolveBuckets', () => {
 
   it('collects entry-level issues', () => {
     const res = resolveBuckets({
-      $select: [{ $bucket: 'fortnight', $field: 'a', $as: 'x' }, { $bucket: 'day', $field: 'b', $tz: 'CET', $as: 'y' }],
+      $select: [{ $bucket: 'fortnight', $field: 'a', $as: 'x' }, { $bucket: 'day', $field: 'b', $tz: 'Mars/Olympus', $as: 'y' }],
       $groupBy: ['x', 'y'],
     })
     expect(res).toEqual({
       ok: false,
       issues: [
         { path: '$select', message: 'Unknown bucket unit "fortnight" — use hour, day, week, month, quarter or year' },
-        { path: '$select', message: 'Time zone "CET" is an alias — use "Europe/Brussels"' },
+        { path: '$select', message: 'Unknown time zone "Mars/Olympus"' },
       ],
     })
   })
